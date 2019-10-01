@@ -3,6 +3,7 @@ package com.rex.websocket;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
@@ -16,6 +17,7 @@ import java.net.SocketAddress;
 
 /**
  * WebSocket server
+ * TODO: Support TLS
  */
 public class WsServer {
 
@@ -23,16 +25,17 @@ public class WsServer {
 
     private final EventLoopGroup mBossGroup = new NioEventLoopGroup(1);
     private final EventLoopGroup mWorkerGroup = new NioEventLoopGroup(); // Default use Runtime.getRuntime().availableProcessors() * 2
-    private final ChannelFuture mServerChannel;
+
+    private final ServerBootstrap mBootstrap;
+    private ChannelFuture mChannelFuture;
 
     /**
-     * Construct and start the server
-     * @param address
+     * Construct the server
      */
-    public WsServer(final SocketAddress address) {
-        sLogger.trace("address:{}", address);
+    public WsServer() {
+        sLogger.trace("");
 
-        mServerChannel = new ServerBootstrap()
+        mBootstrap = new ServerBootstrap()
                 .group(mBossGroup, mWorkerGroup)
                 .channel(NioServerSocketChannel.class)
                 .childHandler(new ChannelInitializer<SocketChannel>() {
@@ -44,22 +47,36 @@ public class WsServer {
                                 .addLast(new ChannelHandlerPathInterceptor());
                     }
                 })
-                .bind(address);
+                .childOption(ChannelOption.SO_KEEPALIVE, true);
     }
 
     /**
-     * Close the websocket server
+     * Start the websocket server
+     *
+     * @param address
      */
-    public void close() {
-        sLogger.trace("");
-        mServerChannel.channel().close();
+    synchronized public void start(final SocketAddress address) {
+        sLogger.trace("address:{}", address);
+        if (mChannelFuture != null) {
+            sLogger.warn("already started");
+            return;
+        }
+        mChannelFuture = mBootstrap.bind(address)
+                .syncUninterruptibly();
     }
 
     /**
-     * Close the websocket server and wait for shutdown properly
+     * Stop the websocket server
      */
-    public void closeSync() {
+    synchronized public void stop() {
         sLogger.trace("");
-        mServerChannel.channel().closeFuture().syncUninterruptibly();
+        if (mChannelFuture == null) {
+            sLogger.warn("not started");
+            return;
+        }
+        mChannelFuture.channel()
+                .close()
+                .syncUninterruptibly();
+        mChannelFuture = null;
     }
 }
