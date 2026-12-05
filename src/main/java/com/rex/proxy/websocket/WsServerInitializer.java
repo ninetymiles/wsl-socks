@@ -39,16 +39,16 @@ public class WsServerInitializer extends ChannelInitializer<SocketChannel> {
             ch.pipeline().addLast(mSslContext.newHandler(ch.alloc()));
         }
 
-        // Add idle timeout handler (15 minutes) to close inactive WebSocket connections
-        ch.pipeline().addLast(new IdleStateHandler(0, 0, 900) { // Neither read nor write for 15min
-            @Override
-            public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
-                if (evt instanceof IdleStateEvent) {
+        // Close inactive WebSocket connections, 0 disables the idle timeout
+        if (mConfig.serverIdleSeconds > 0) {
+            ch.pipeline().addLast(new IdleStateHandler(0, 0, mConfig.serverIdleSeconds) { // Neither read nor write
+                @Override
+                protected void channelIdle(ChannelHandlerContext ctx, IdleStateEvent evt) throws Exception {
                     sLogger.info("WebSocket connection idle timeout {}, closing", ctx.channel().remoteAddress());
                     ctx.close();
                 }
-            }
-        });
+            });
+        }
 
         //ch.pipeline().addLast(new LoggingHandler(LogLevel.DEBUG));
         ch.pipeline()

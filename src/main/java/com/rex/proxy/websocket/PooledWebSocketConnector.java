@@ -1,13 +1,16 @@
 package com.rex.proxy.websocket;
 
 import com.rex.proxy.WslLocal;
-import com.rex.proxy.websocket.control.WsProxyControlCodec;
-import io.netty.buffer.Unpooled;
-import io.netty.channel.*;
+import com.rex.proxy.websocket.control.ControlMessage;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.SimpleUserEventChannelHandler;
 import io.netty.util.concurrent.Future;
-import io.netty.util.concurrent.GenericFutureListener;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.function.Supplier;
 
 /**
  * Helper class to manage pooled WebSocket connections.
@@ -25,70 +28,188 @@ public class PooledWebSocketConnector {
      * @param dstPort Destination port
      * @param localCtx Local socket context (SOCKS or HTTP)
      * @param config WslLocal configuration
-     * @param stateHandler Handler to receive remote state events
+     * @param stateHandlerFactory Creates a state handler per attempt, a retry needs a fresh instance
      */
     public static void connect(
             String dstAddr,
             int dstPort,
             ChannelHandlerContext localCtx,
             WslLocal.Configuration config,
-            SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent> stateHandler) {
+            Supplier<SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>> stateHandlerFactory) {
 
         sLogger.debug("Connect to {}:{} using pooled WebSocket", dstAddr, dstPort);
+        new Tunnel(dstAddr, dstPort, localCtx, config, stateHandlerFactory).start();
+    }
 
-        // Acquire a WebSocket channel from the pool
-        Future<Channel> acquireFuture = WebSocketChannelPoolManager.getInstance()
-                .acquire(dstAddr, dstPort, localCtx, config);
+    /**
+     * One tunnel over one pooled WebSocket connection.
+     * A tunnel owns the acquire, assemble, release and retry sequence of a single local connection.
+     */
+    private static final class Tunnel {
 
-        acquireFuture.addListener(new GenericFutureListener<Future<Channel>>() {
-            @Override
-            public void operationComplete(Future<Channel> future) throws Exception {
-                if (!future.isSuccess()) {
-                    sLogger.warn("Failed to acquire WebSocket channel: {}", future.cause().toString());
-                    // Notify failure
-                    localCtx.pipeline().fireUserEventTriggered(WslLocal.RemoteStateEvent.REMOTE_FAILED);
-                    return;
+        private final String mDstAddr;
+        private final int mDstPort;
+        private final ChannelHandlerContext mLocalCtx;
+        private final WslLocal.Configuration mConfig;
+        private final Supplier<SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>> mStateHandlerFactory;
+
+        private Channel mWsChannel;
+        private ChannelFutureListener mWsCloseListener;
+        private SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent> mStateHandler;
+        private boolean mLocalClosed;
+        private boolean mFinished;
+
+        Tunnel(String dstAddr, int dstPort, ChannelHandlerContext localCtx, WslLocal.Configuration config,
+               Supplier<SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>> stateHandlerFactory) {
+            mDstAddr = dstAddr;
+            mDstPort = dstPort;
+            mLocalCtx = localCtx;
+            mConfig = config;
+            mStateHandlerFactory = stateHandlerFactory;
+        }
+
+        void start() {
+            mLocalCtx.channel().closeFuture().addListener(future -> onLocalClosed());
+            acquire(0);
+        }
+
+        private void acquire(final int attempt) {
+            WebSocketChannelPoolManager.getInstance().acquire().addListener(new io.netty.util.concurrent.GenericFutureListener<Future<Channel>>() {
+                @Override
+                public void operationComplete(Future<Channel> future) {
+                    if (!future.isSuccess()) {
+                        sLogger.warn("Failed to acquire WebSocket channel: {}", future.cause().toString());
+                        if (!mLocalClosed) {
+                            reportFailure();
+                        }
+                        return;
+                    }
+                    final Channel wsChannel = future.getNow();
+                    if (mLocalClosed || mFinished) {
+                        wsChannel.close();
+                        return;
+                    }
+                    if (wsChannel.eventLoop().inEventLoop()) {
+                        assemble(wsChannel, attempt);
+                    } else {
+                        wsChannel.eventLoop().execute(() -> assemble(wsChannel, attempt));
+                    }
                 }
+            });
+        }
 
-                Channel wsChannel = future.getNow();
-                sLogger.debug("Acquired WebSocket channel {}", wsChannel);
+        private void assemble(Channel wsChannel, final int attempt) {
+            try {
+                mWsChannel = wsChannel;
+                wsChannel.attr(WsClientHandler.ATTR_ESTABLISHED).set(false);
+                boolean reused = Boolean.TRUE.equals(wsChannel.attr(WebSocketChannelPoolManager.ATTR_REUSED).get());
 
-                // Add codec and state event handler to WebSocket pipeline
-                wsChannel.pipeline()
-                        .addLast("controlCodec", new WsProxyControlCodec())
-                        .addLast("stateHandler", stateHandler);
-
-                // Send connect request to WslServer
-                // The WsClientHandler will handle the protocol handshake
-                // Pass isPooled=true to indicate this is a pooled connection
-                WsClientHandler clientHandler = new WsClientHandler(localCtx.channel(), dstAddr, dstPort, config.proxyUid, true);
+                // A handler instance can not be added again after removal, so every attempt
+                // needs its own handler from the factory
+                mStateHandler = mStateHandlerFactory.get();
+                wsChannel.pipeline().addLast("stateHandler", mStateHandler);
+                WsClientHandler clientHandler = new WsClientHandler(
+                        mLocalCtx.channel(), mDstAddr, mDstPort, mConfig.proxyUid, reused,
+                        () -> onConnectTimeout(attempt, reused));
                 wsChannel.pipeline().addLast("wsClientHandler", clientHandler);
 
-                // Set up cleanup when local socket closes
-                localCtx.channel().closeFuture().addListener(new ChannelFutureListener() {
-                    @Override
-                    public void operationComplete(ChannelFuture future) throws Exception {
-                        sLogger.debug("Local socket closed, returning WebSocket to pool");
-
-                        // Return the WebSocket channel to pool
-                        // This will clean up handlers and keep the connection alive
-                        WebSocketChannelPoolManager.getInstance().release(wsChannel, dstAddr, dstPort);
+                mWsCloseListener = future -> {
+                    if (mFinished) {
+                        return;
                     }
-                });
-
-                // Set up cleanup when WebSocket closes unexpectedly
-                wsChannel.closeFuture().addListener(new ChannelFutureListener() {
-                    @Override
-                    public void operationComplete(ChannelFuture future) throws Exception {
-                        sLogger.debug("WebSocket connection lost {}", future.channel().remoteAddress());
-                        // Close local socket if it's still active
-                        if (localCtx.channel().isActive()) {
-                            localCtx.writeAndFlush(Unpooled.EMPTY_BUFFER)
-                                    .addListener(ChannelFutureListener.CLOSE);
-                        }
+                    sLogger.debug("WebSocket connection lost {}", future.channel().remoteAddress());
+                    mFinished = true;
+                    if (mLocalCtx.channel().isActive()) {
+                        mLocalCtx.channel().close();
                     }
-                });
+                };
+                wsChannel.closeFuture().addListener(mWsCloseListener);
+            } catch (Exception ex) {
+                // This runs inside the pool acquisition callback, outside the inbound request try/catch,
+                // so a failed assembly must report the failure and close the channel explicitly.
+                sLogger.warn("Failed to assemble pooled channel - {}", ex.getClass().getSimpleName());
+                sLogger.debug("Failed to assemble pooled channel", ex);
+                wsChannel.close();
+                if (!mLocalClosed) {
+                    reportFailure();
+                }
             }
-        });
+        }
+
+        private void onLocalClosed() {
+            mLocalClosed = true;
+            if (mWsChannel == null || mFinished) {
+                return;
+            }
+
+            mFinished = true;
+            removeWsCloseListener(mWsChannel);
+
+            Channel wsChannel = mWsChannel;
+            if (Boolean.TRUE.equals(wsChannel.attr(WsClientHandler.ATTR_ESTABLISHED).get()) && wsChannel.isActive()) {
+                // The tunnel is alive, release the target first, then return the connection to the pool
+                ControlMessage msg = new ControlMessage();
+                msg.type = "request";
+                msg.action = "disconnect";
+                wsChannel.writeAndFlush(msg).addListener(future -> {
+                    if (future.isSuccess()) {
+                        WebSocketChannelPoolManager.getInstance().release(wsChannel);
+                    } else {
+                        wsChannel.close();
+                    }
+                });
+            } else {
+                // Tunnel never established, the WebSocket may be half dead and must not be reused
+                wsChannel.close();
+            }
+        }
+
+        private void onConnectTimeout(int attempt, boolean reused) {
+            if (mFinished) {
+                return;
+            }
+            Channel wsChannel = mWsChannel;
+            if (wsChannel != null) {
+                removeWsCloseListener(wsChannel);
+                if (mStateHandler != null && wsChannel.pipeline().context(mStateHandler) != null) {
+                    wsChannel.pipeline().remove(mStateHandler);
+                }
+                wsChannel.close();
+                mWsChannel = null;
+            }
+
+            if (mLocalClosed) {
+                return;
+            }
+            if (attempt == 0 && reused) {
+                // A dead pooled connection caused the timeout, retry once with a fresh connection
+                acquire(1);
+                return;
+            }
+            reportFailure();
+        }
+
+        private void removeWsCloseListener(Channel wsChannel) {
+            if (mWsCloseListener != null && wsChannel != null) {
+                wsChannel.closeFuture().removeListener(mWsCloseListener);
+                mWsCloseListener = null;
+            }
+        }
+
+        private void reportFailure() {
+            if (mFinished) {
+                return;
+            }
+            mFinished = true;
+            try {
+                SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent> stateHandler = mStateHandler;
+                if (stateHandler == null) {
+                    stateHandler = mStateHandlerFactory.get();
+                }
+                stateHandler.userEventTriggered(mLocalCtx, WslLocal.RemoteStateEvent.REMOTE_FAILED);
+            } catch (Exception ex) {
+                sLogger.debug("Failed to report remote failure", ex);
+            }
+        }
     }
 }

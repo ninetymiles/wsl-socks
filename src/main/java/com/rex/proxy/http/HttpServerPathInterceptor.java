@@ -11,6 +11,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.InetSocketAddress;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -103,7 +104,7 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
             }
             sLogger.debug("Connect <{}>", address);
 
-            SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent> handler = new SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>() {
+            Supplier<SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>> handlerFactory = () -> new SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>() {
                 @Override
                 protected void eventReceived(ChannelHandlerContext remoteCtx, WslLocal.RemoteStateEvent evt) throws Exception {
                     sLogger.trace("evt:{} remoteCtx:{}", evt, remoteCtx);
@@ -134,8 +135,7 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
 
             if (mConfig.proxyUri != null) {
                 // Use connection pool for WebSocket connections
-                PooledWebSocketConnector.connect(addr, port, ctx, mConfig, handler
-                );
+                PooledWebSocketConnector.connect(addr, port, ctx, mConfig, handlerFactory);
             } else {
                 // Direct connection without proxy
                 EventLoop eventLoop = (mGroup != null) ? mGroup.next() : ctx.channel().eventLoop();
@@ -157,7 +157,7 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
                                     sLogger.info("Tunnel established {}", address);
                                     future.channel()
                                             .pipeline()
-                                            .addLast(handler);
+                                            .addLast(handlerFactory.get());
                                 } else {
                                     sLogger.warn("Connect failed {} - {}", address, future.cause() == null ? "null" : future.cause().getClass().getSimpleName());
                                     sLogger.debug("Connect failed {}", address, future.cause());

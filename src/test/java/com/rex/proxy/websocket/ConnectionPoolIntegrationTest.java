@@ -2,359 +2,203 @@ package com.rex.proxy.websocket;
 
 import com.rex.proxy.WslLocal;
 import com.rex.proxy.WslServer;
-import io.netty.bootstrap.ServerBootstrap;
-import io.netty.channel.*;
-import io.netty.channel.nio.NioEventLoopGroup;
-import io.netty.channel.socket.SocketChannel;
-import io.netty.channel.socket.nio.NioServerSocketChannel;
-import io.netty.handler.codec.http.HttpObjectAggregator;
-import io.netty.handler.codec.http.HttpServerCodec;
-import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
+import com.rex.proxy.utils.EchoServer;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.SimpleUserEventChannelHandler;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.util.concurrent.Future;
+import okhttp3.Response;
+import okhttp3.WebSocket;
+import okhttp3.WebSocketListener;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
+import org.jetbrains.annotations.NotNull;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import static org.junit.Assert.*;
 
 /**
- * Integration test for connection pooling and authorization protocol
- *
- * This test starts a real WebSocket server and tests the full flow:
- * 1. Connection establishment
- * 2. Authorization handshake
- * 3. Connection pooling and reuse
- * 4. Idle timeout
+ * Integration test of the local proxy using the global WebSocket connection pool
  */
 public class ConnectionPoolIntegrationTest {
 
-    private EventLoopGroup serverBossGroup;
-    private EventLoopGroup serverWorkerGroup;
-    private Channel serverChannel;
-    private int serverPort;
-    private WslServer.Configuration serverConfig;
-    private WslLocal.Configuration clientConfig;
+    private WebSocketChannelPoolManager poolManager;
 
     @Before
-    public void setUp() throws Exception {
-        // Setup server configuration
-        serverConfig = new WslServer.Configuration();
-        serverConfig.proxyUid = "test-integration-secret";
-
-        // Setup client configuration
-        clientConfig = new WslLocal.Configuration();
-        clientConfig.proxyUid = "test-integration-secret";
-
-        // Start WebSocket server
-        startWebSocketServer();
-
-        // Update client config with actual server port
-        clientConfig.proxyUri = new URI("ws://localhost:" + serverPort + "/proxy");
+    public void setUp() {
+        poolManager = WebSocketChannelPoolManager.getInstance();
+        poolManager.shutdown();
     }
 
     @After
-    public void tearDown() throws Exception {
-        // Shutdown pool manager
-        WebSocketChannelPoolManager.getInstance().shutdown();
-
-        // Shutdown server
-        if (serverChannel != null) {
-            serverChannel.close().sync();
-        }
-        if (serverBossGroup != null) {
-            serverBossGroup.shutdownGracefully();
-        }
-        if (serverWorkerGroup != null) {
-            serverWorkerGroup.shutdownGracefully();
-        }
-    }
-
-    private void startWebSocketServer() throws Exception {
-        serverBossGroup = new NioEventLoopGroup(1);
-        serverWorkerGroup = new NioEventLoopGroup();
-
-        ServerBootstrap bootstrap = new ServerBootstrap();
-        bootstrap.group(serverBossGroup, serverWorkerGroup)
-                .channel(NioServerSocketChannel.class)
-                .childHandler(new ChannelInitializer<SocketChannel>() {
-                    @Override
-                    protected void initChannel(SocketChannel ch) {
-                        ChannelPipeline pipeline = ch.pipeline();
-                        pipeline.addLast(new HttpServerCodec());
-                        pipeline.addLast(new HttpObjectAggregator(65536));
-                        pipeline.addLast(new WebSocketServerProtocolHandler("/proxy"));
-                        pipeline.addLast(new WsProxyControlHandler(serverWorkerGroup, serverConfig));
-                    }
-                });
-
-        // Bind to random port
-        serverChannel = bootstrap.bind(0).sync().channel();
-        serverPort = ((InetSocketAddress) serverChannel.localAddress()).getPort();
+    public void tearDown() {
+        poolManager.shutdown();
     }
 
     @Test
-    public void testBasicConnectionEstablishment() throws Exception {
-        WebSocketChannelPoolManager poolManager = WebSocketChannelPoolManager.getInstance();
+    public void testReuseAcrossClientConnections() throws Exception {
+        EchoServer echoServer = new EchoServer().start();
+        WslServer server = new WslServer()
+                .config(new WslServer.Configuration("127.0.0.1", 0))
+                .start();
 
-        CountDownLatch latch = new CountDownLatch(1);
-
-        // Simulate a local connection context (using embedded channel for simplicity)
-        io.netty.channel.embedded.EmbeddedChannel localChannel = new io.netty.channel.embedded.EmbeddedChannel();
-
-        // Add a dummy handler so pipeline().firstContext() returns a valid context
-        localChannel.pipeline().addLast(new io.netty.channel.ChannelInboundHandlerAdapter() {});
-
-        // Acquire a connection
-        io.netty.util.concurrent.Future<Channel> future = poolManager.acquire(
-                "www.example.com",
-                443,
-                localChannel.pipeline().firstContext(),
-                clientConfig
-        );
-
-        if (future != null) {
-            future.addListener((io.netty.util.concurrent.GenericFutureListener<io.netty.util.concurrent.Future<Channel>>) f -> {
-                if (f.isSuccess()) {
-                    Channel wsChannel = f.getNow();
-                    assertNotNull("WebSocket channel should not be null", wsChannel);
-                    assertTrue("WebSocket channel should be active", wsChannel.isActive());
-                    latch.countDown();
-                } else {
-                    // Connection may fail due to network issues, but should not crash
-                    latch.countDown();
-                }
-            });
-
-            assertTrue("Connection should complete", latch.await(10, TimeUnit.SECONDS));
-        }
-
-        localChannel.close();
-    }
-
-    @Test
-    public void testConnectionReuse() throws Exception {
-        WebSocketChannelPoolManager poolManager = WebSocketChannelPoolManager.getInstance();
-
-        io.netty.channel.embedded.EmbeddedChannel localChannel1 = new io.netty.channel.embedded.EmbeddedChannel();
-        io.netty.channel.embedded.EmbeddedChannel localChannel2 = new io.netty.channel.embedded.EmbeddedChannel();
-
-        // Add dummy handlers so pipeline().firstContext() returns valid contexts
-        localChannel1.pipeline().addLast(new io.netty.channel.ChannelInboundHandlerAdapter() {});
-        localChannel2.pipeline().addLast(new io.netty.channel.ChannelInboundHandlerAdapter() {});
+        WslLocal.Configuration config = new WslLocal.Configuration();
+        config.bindAddress = "127.0.0.1";
+        config.bindPort = 0;
+        config.proxyUri = new URI("ws://127.0.0.1:" + server.port() + "/");
+        WslLocal local = new WslLocal().config(config).start();
 
         try {
-            CountDownLatch latch1 = new CountDownLatch(1);
-            final Channel[] firstChannel = new Channel[1];
+            socksEcho(local.port(), "127.0.0.1", echoServer.port(), "first-request");
+            socksEcho(local.port(), "127.0.0.1", echoServer.port(), "second-request");
+        } finally {
+            local.stop();
+            server.stop();
+            echoServer.stop();
+        }
+    }
 
-            // First acquisition
-            io.netty.util.concurrent.Future<Channel> future1 = poolManager.acquire(
-                    "reuse.example.com",
-                    443,
-                    localChannel1.pipeline().firstContext(),
-                    clientConfig
-            );
+    @Test
+    public void testLocalOwnsPoolLifecycle() throws Exception {
+        WslServer server = new WslServer()
+                .config(new WslServer.Configuration("127.0.0.1", 0))
+                .start();
 
-            if (future1 != null) {
-                future1.addListener((io.netty.util.concurrent.GenericFutureListener<io.netty.util.concurrent.Future<Channel>>) f -> {
-                    if (f.isSuccess()) {
-                        firstChannel[0] = f.getNow();
-                    }
-                    latch1.countDown();
-                });
+        WslLocal.Configuration config = new WslLocal.Configuration();
+        config.bindAddress = "127.0.0.1";
+        config.bindPort = 0;
+        config.proxyUri = new URI("ws://127.0.0.1:" + server.port() + "/");
+        WslLocal local = new WslLocal().config(config).start();
 
-                latch1.await(10, TimeUnit.SECONDS);
+        try {
+            Channel channel = poolManager.acquire().get(10, TimeUnit.SECONDS);
+            assertTrue(channel.isActive());
+            poolManager.release(channel);
 
-                if (firstChannel[0] != null && firstChannel[0].isActive()) {
-                    // Release first connection
-                    poolManager.release(firstChannel[0], "reuse.example.com", 443);
+            local.stop();
+            Future<Channel> afterStop = poolManager.acquire();
+            assertTrue(afterStop.await(2, TimeUnit.SECONDS));
+            assertFalse("Pool should be closed with the local proxy", afterStop.isSuccess());
 
-                    // Wait a bit for release to complete
-                    Thread.sleep(100);
+            local.start();
+            Channel restarted = poolManager.acquire().get(10, TimeUnit.SECONDS);
+            assertTrue("Restart should create a working pool", restarted.isActive());
+            poolManager.release(restarted);
+        } finally {
+            local.stop();
+            server.stop();
+        }
+    }
 
-                    // Second acquisition - should reuse the same channel
-                    CountDownLatch latch2 = new CountDownLatch(1);
-                    final Channel[] secondChannel = new Channel[1];
+    @Test
+    public void testReusedConnectionRetriedAfterConnectTimeout() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
 
-                    io.netty.util.concurrent.Future<Channel> future2 = poolManager.acquire(
-                            "reuse.example.com",
-                            443,
-                            localChannel2.pipeline().firstContext(),
-                            clientConfig
-                    );
+        final CountDownLatch opens = new CountDownLatch(2);
+        WebSocketListener silentListener = new WebSocketListener() {
+            @Override
+            public void onOpen(@NotNull WebSocket webSocket, @NotNull Response response) {
+                opens.countDown();
+            }
+        };
+        WebSocketListener successListener = new WebSocketListener() {
+            @Override
+            public void onOpen(@NotNull WebSocket webSocket, @NotNull Response response) {
+                opens.countDown();
+            }
 
-                    if (future2 != null) {
-                        future2.addListener((io.netty.util.concurrent.GenericFutureListener<io.netty.util.concurrent.Future<Channel>>) f -> {
-                            if (f.isSuccess()) {
-                                secondChannel[0] = f.getNow();
+            @Override
+            public void onMessage(@NotNull WebSocket webSocket, @NotNull String text) {
+                webSocket.send("{\"type\":\"response\",\"action\":\"success\"}");
+            }
+        };
+        server.enqueue(new MockResponse()
+                .withWebSocketUpgrade(silentListener)
+                .setHeader("Sec-WebSocket-Protocol", "com.rex.websocket.protocol.proxy2"));
+        server.enqueue(new MockResponse()
+                .withWebSocketUpgrade(successListener)
+                .setHeader("Sec-WebSocket-Protocol", "com.rex.websocket.protocol.proxy2"));
+
+        WslLocal.Configuration config = new WslLocal.Configuration();
+        config.bindAddress = "127.0.0.1";
+        config.bindPort = 0;
+        config.proxyUri = new URI("ws://127.0.0.1:" + server.getPort() + "/");
+        WslLocal local = new WslLocal().config(config).start();
+
+        try {
+            // Make the pooled channel reused before the tunnel is built
+            Channel pooled = poolManager.acquire().get(10, TimeUnit.SECONDS);
+            poolManager.release(pooled);
+            Thread.sleep(500);
+
+            EmbeddedChannel localChannel = new EmbeddedChannel(new ChannelInboundHandlerAdapter());
+            final CountDownLatch ready = new CountDownLatch(1);
+            Supplier<SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>> factory =
+                    () -> new SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>() {
+                        @Override
+                        protected void eventReceived(ChannelHandlerContext ctx, WslLocal.RemoteStateEvent evt) {
+                            if (evt == WslLocal.RemoteStateEvent.REMOTE_READY) {
+                                ready.countDown();
                             }
-                            latch2.countDown();
-                        });
-
-                        latch2.await(10, TimeUnit.SECONDS);
-
-                        if (secondChannel[0] != null) {
-                            // Should be the same channel (reused from pool)
-                            assertSame("Should reuse the same channel", firstChannel[0], secondChannel[0]);
                         }
-                    }
-                }
-            }
-        } finally {
-            localChannel1.close();
-            localChannel2.close();
-        }
-    }
+                    };
+            PooledWebSocketConnector.connect("127.0.0.1", 1, localChannel.pipeline().firstContext(), config, factory);
 
-    @Test
-    public void testDifferentDestinationsUseDifferentConnections() throws Exception {
-        WebSocketChannelPoolManager poolManager = WebSocketChannelPoolManager.getInstance();
-
-        io.netty.channel.embedded.EmbeddedChannel localChannel1 = new io.netty.channel.embedded.EmbeddedChannel();
-        io.netty.channel.embedded.EmbeddedChannel localChannel2 = new io.netty.channel.embedded.EmbeddedChannel();
-
-        // Add dummy handlers so pipeline().firstContext() returns valid contexts
-        localChannel1.pipeline().addLast(new io.netty.channel.ChannelInboundHandlerAdapter() {});
-        localChannel2.pipeline().addLast(new io.netty.channel.ChannelInboundHandlerAdapter() {});
-
-        try {
-            CountDownLatch latch = new CountDownLatch(2);
-            final Channel[] channel1 = new Channel[1];
-            final Channel[] channel2 = new Channel[1];
-
-            // Acquire connection to first destination
-            io.netty.util.concurrent.Future<Channel> future1 = poolManager.acquire(
-                    "host1.example.com",
-                    443,
-                    localChannel1.pipeline().firstContext(),
-                    clientConfig
-            );
-
-            if (future1 != null) {
-                future1.addListener((io.netty.util.concurrent.GenericFutureListener<io.netty.util.concurrent.Future<Channel>>) f -> {
-                    if (f.isSuccess()) {
-                        channel1[0] = f.getNow();
-                    }
-                    latch.countDown();
-                });
-            } else {
-                latch.countDown();
-            }
-
-            // Acquire connection to second destination
-            io.netty.util.concurrent.Future<Channel> future2 = poolManager.acquire(
-                    "host2.example.com",
-                    443,
-                    localChannel2.pipeline().firstContext(),
-                    clientConfig
-            );
-
-            if (future2 != null) {
-                future2.addListener((io.netty.util.concurrent.GenericFutureListener<io.netty.util.concurrent.Future<Channel>>) f -> {
-                    if (f.isSuccess()) {
-                        channel2[0] = f.getNow();
-                    }
-                    latch.countDown();
-                });
-            } else {
-                latch.countDown();
-            }
-
-            assertTrue("Both acquisitions should complete", latch.await(10, TimeUnit.SECONDS));
-
-            if (channel1[0] != null && channel2[0] != null) {
-                // Should be different channels (different destinations)
-                assertNotSame("Different destinations should use different channels",
-                        channel1[0], channel2[0]);
-            }
-        } finally {
-            localChannel1.close();
-            localChannel2.close();
-        }
-    }
-
-    @Test
-    public void testAuthorizationProtocol() throws Exception {
-        // This test verifies the authorization handshake works end-to-end
-        WebSocketChannelPoolManager poolManager = WebSocketChannelPoolManager.getInstance();
-
-        io.netty.channel.embedded.EmbeddedChannel localChannel = new io.netty.channel.embedded.EmbeddedChannel();
-
-        // Add dummy handler so pipeline().firstContext() returns a valid context
-        localChannel.pipeline().addLast(new io.netty.channel.ChannelInboundHandlerAdapter() {});
-
-        try {
-            CountDownLatch latch = new CountDownLatch(1);
-            final boolean[] success = {false};
-
-            io.netty.util.concurrent.Future<Channel> future = poolManager.acquire(
-                    "auth.example.com",
-                    443,
-                    localChannel.pipeline().firstContext(),
-                    clientConfig
-            );
-
-            if (future != null) {
-                future.addListener((io.netty.util.concurrent.GenericFutureListener<io.netty.util.concurrent.Future<Channel>>) f -> {
-                    success[0] = f.isSuccess();
-                    latch.countDown();
-                });
-
-                assertTrue("Authorization should complete", latch.await(10, TimeUnit.SECONDS));
-
-                if (success[0]) {
-                    Channel wsChannel = future.getNow();
-                    assertTrue("Channel should be active after auth", wsChannel.isActive());
-                }
-            }
-        } finally {
+            assertTrue("The retried tunnel should establish", ready.await(20, TimeUnit.SECONDS));
+            assertTrue("A timed out reused connection should be retried once", opens.await(15, TimeUnit.SECONDS));
             localChannel.close();
+        } finally {
+            local.stop();
+            server.close();
         }
     }
 
-    @Test
-    public void testIdleHandlerCleanupOnRelease() throws Exception {
-        // Test that cleanupChannel removes IdleWebSocketHandler from pipeline
-        WebSocketChannelPoolManager poolManager = WebSocketChannelPoolManager.getInstance();
-
-        io.netty.channel.embedded.EmbeddedChannel localChannel = new io.netty.channel.embedded.EmbeddedChannel();
-        localChannel.pipeline().addLast(new io.netty.channel.ChannelInboundHandlerAdapter() {});
-
+    private void socksEcho(int proxyPort, String host, int targetPort, String payload) throws Exception {
+        Socket client = new Socket();
         try {
-            // Acquire a connection from pool - this creates a new pool
-            io.netty.util.concurrent.Future<Channel> future = poolManager.acquire(
-                    "cleanup-handler-test.example.com",
-                    443,
-                    localChannel.pipeline().firstContext(),
-                    clientConfig
-            );
+            client.connect(new InetSocketAddress("127.0.0.1", proxyPort), 3000);
+            client.setSoTimeout(5000);
+            DataOutputStream out = new DataOutputStream(client.getOutputStream());
+            DataInputStream in = new DataInputStream(client.getInputStream());
 
-            // Wait for acquire with timeout
-            assertTrue("Acquire should complete", future.await(5, TimeUnit.SECONDS));
+            out.write(new byte[] { 0x05, 0x01, 0x00 });
+            assertEquals(0x05, in.readUnsignedByte());
+            assertEquals(0x00, in.readUnsignedByte());
 
-            if (future.isSuccess()) {
-                Channel wsChannel = future.getNow();
+            out.writeByte(0x05);
+            out.writeByte(0x01);
+            out.writeByte(0x00);
+            out.writeByte(0x01);
+            out.write(InetAddress.getByName(host).getAddress());
+            out.writeShort(targetPort);
 
-                // Verify IdleWebSocketHandler was added to the channel pipeline
-                assertNotNull("IdleWebSocketHandler should be in pipeline after acquire",
-                        wsChannel.pipeline().get(IdleWebSocketHandler.class));
+            byte[] response = new byte[10];
+            in.readFully(response);
+            assertEquals(0x00, response[1]);
 
-                // Manually call cleanupChannel to simulate release
-                // Use reflection since cleanupChannel is private
-                java.lang.reflect.Method cleanupMethod = WebSocketChannelPoolManager.class
-                        .getDeclaredMethod("cleanupChannel", Channel.class);
-                cleanupMethod.setAccessible(true);
-                cleanupMethod.invoke(poolManager, wsChannel);
-
-                // After cleanup, the pipeline should no longer contain IdleWebSocketHandler
-                assertNull("IdleWebSocketHandler should be removed from pipeline after cleanup",
-                        wsChannel.pipeline().get(IdleWebSocketHandler.class));
-            }
+            byte[] data = payload.getBytes(StandardCharsets.UTF_8);
+            out.write(data);
+            byte[] echo = new byte[data.length];
+            in.readFully(echo);
+            assertArrayEquals(data, echo);
         } finally {
-            localChannel.close();
+            client.close();
         }
     }
 }

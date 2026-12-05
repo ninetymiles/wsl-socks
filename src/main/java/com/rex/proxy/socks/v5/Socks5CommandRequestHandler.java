@@ -18,6 +18,7 @@ import org.slf4j.LoggerFactory;
 import java.net.Inet6Address;
 import java.net.InetSocketAddress;
 import java.util.NoSuchElementException;
+import java.util.function.Supplier;
 
 @ChannelHandler.Sharable
 public final class Socks5CommandRequestHandler extends SimpleChannelInboundHandler<Socks5CommandRequest> {
@@ -75,7 +76,7 @@ public final class Socks5CommandRequestHandler extends SimpleChannelInboundHandl
                 }
                 sLogger.debug("Proxy tunnel to {}:{}", dstAddr, dstPort);
 
-                SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent> handler = new SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>() {
+                Supplier<SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>> handlerFactory = () -> new SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>() {
                     @Override
                     protected void eventReceived(ChannelHandlerContext remoteCtx, WslLocal.RemoteStateEvent evt) throws Exception {
                         sLogger.trace("evt:{} remoteCtx:{}", evt, remoteCtx);
@@ -101,8 +102,7 @@ public final class Socks5CommandRequestHandler extends SimpleChannelInboundHandl
                 };
 
                 // Use connection pool for WebSocket connections
-                PooledWebSocketConnector.connect(request.dstAddr(), request.dstPort(), ctx, mConfig, handler
-                );
+                PooledWebSocketConnector.connect(request.dstAddr(), request.dstPort(), ctx, mConfig, handlerFactory);
             } else {
                 sLogger.debug("Proxy direct to {}:{}", request.dstAddr(), request.dstPort());
                 bootstrap.handler(new BridgeChannelInitializer(mConfig, ctx))

@@ -47,6 +47,19 @@ authPassword=password
 
 If you need a simple standalone socks5 proxy, remove the 'proxyUri' property.
 
+#### WebSocket connection pool
+
+The local proxy reuses WebSocket tunnels through one global connection pool.
+A pooled tunnel can serve any target, so a new request reuses an idle tunnel when possible.
+
+```
+poolIdleSeconds=900
+```
+
+`poolIdleSeconds` closes a tunnel that is not used for this long, default 900, `0` disables it.
+
+When a request finishes, the local proxy sends `{"type":"request","action":"disconnect"}` to close the target connection and returns the tunnel to the pool.
+
 #### HTTP Proxy
 
 Since v1.5, also can support http proxy mode, add 'bindProtocol=http' into config file to specify local inbound protocol, default 'bindProtocol=socks'.

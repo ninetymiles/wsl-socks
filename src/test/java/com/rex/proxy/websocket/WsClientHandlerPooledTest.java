@@ -1,40 +1,31 @@
 package com.rex.proxy.websocket;
 
 import com.google.gson.Gson;
-import com.rex.proxy.WslLocal;
 import com.rex.proxy.websocket.control.ControlMessage;
 import com.rex.proxy.websocket.control.WsProxyControlCodec;
-import io.netty.buffer.ByteBuf;
-import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
-import java.net.URI;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.Base64;
 
 import static org.junit.Assert.*;
 
 /**
- * Test WsClientHandler in pooled connection mode
+ * Test WsClientHandler connect flow for new, reused and unauthenticated connections
  */
 public class WsClientHandlerPooledTest {
 
-    private WslLocal.Configuration config;
+    private static final String SECRET = "test-secret";
+
     private EmbeddedChannel wsChannel;
     private EmbeddedChannel localChannel;
     private Gson gson;
 
     @Before
-    public void setUp() throws Exception {
-        config = new WslLocal.Configuration();
-        config.proxyUri = new URI("ws://localhost:9777/proxy");
-        config.proxyUid = "test-secret";
-
-        wsChannel = new EmbeddedChannel();
+    public void setUp() {
         localChannel = new EmbeddedChannel();
         gson = new Gson();
     }
@@ -49,203 +40,100 @@ public class WsClientHandlerPooledTest {
         }
     }
 
-    /**
-     * Helper: Read outbound TextWebSocketFrame and decode to ControlMessage
-     */
-    private ControlMessage readOutbound(EmbeddedChannel channel) {
-        TextWebSocketFrame frame = channel.readOutbound();
-        if (frame == null) return null;
-        String text = frame.text();
-        frame.release();
-        return gson.fromJson(text, ControlMessage.class);
-    }
-
-    /**
-     * Helper: Encode ControlMessage and write as inbound TextWebSocketFrame
-     */
-    private void writeInbound(EmbeddedChannel channel, ControlMessage msg) {
-        channel.writeInbound(new TextWebSocketFrame(gson.toJson(msg)));
-    }
-
-    @Test
-    public void testPooledModeSkipsHello() {
-        // Create handler in pooled mode
-        WsClientHandler handler = new WsClientHandler(
-                localChannel,
-                "www.example.com",
-                443,
-                config.proxyUid,
-                true  // isPooled = true
-        );
-
-        EmbeddedChannel testChannel = new EmbeddedChannel(new WsProxyControlCodec(), handler);
-
-        // In pooled mode, should immediately send connect request
-        ControlMessage msg = readOutbound(testChannel);
-        assertNotNull("Should send message", msg);
-        assertEquals("Should be request type", "request", msg.type);
-        assertEquals("Should be connect action", "connect", msg.action);
-        assertEquals("Should have correct address", "www.example.com", msg.address);
-        assertEquals("Should have correct port", Integer.valueOf(443), msg.port);
-
-        testChannel.close();
-    }
-
-    @Test
-    public void testNonPooledModeWaitsForHello() {
-        // Create handler in non-pooled mode
-        WsClientHandler handler = new WsClientHandler(
-                localChannel,
-                "www.example.com",
-                443,
-                config.proxyUid,
-                false  // isPooled = false
-        );
-
-        EmbeddedChannel testChannel = new EmbeddedChannel(new WsProxyControlCodec(), handler);
-
-        // Should not send connect immediately (waits for hello)
-        ControlMessage msg = readOutbound(testChannel);
-        assertNull("Should not send message before hello", msg);
-
-        testChannel.close();
-    }
-
-    @Test
-    public void testPooledModeWithoutAuthSendsConnectDirectly() {
-        // Config without auth
-        WslLocal.Configuration noAuthConfig = new WslLocal.Configuration();
-        try {
-            noAuthConfig.proxyUri = new URI("ws://localhost:9777/proxy");
-            noAuthConfig.proxyUid = null; // No auth
-        } catch (Exception e) {
-            fail("URI creation failed");
+    private ControlMessage readOutbound() {
+        TextWebSocketFrame frame = wsChannel.readOutbound();
+        if (frame == null) {
+            return null;
         }
+        ControlMessage msg = gson.fromJson(frame.text(), ControlMessage.class);
+        frame.release();
+        return msg;
+    }
 
-        WsClientHandler handler = new WsClientHandler(
-                localChannel,
-                "www.example.com",
-                443,
-                noAuthConfig.proxyUid,
-                true  // isPooled = true
-        );
-
-        EmbeddedChannel testChannel = new EmbeddedChannel(new WsProxyControlCodec(), handler);
-
-        // Should send connect request without token
-        ControlMessage msg = readOutbound(testChannel);
-        assertNotNull("Should send connect", msg);
-        assertEquals("Should be connect request", "connect", msg.action);
-        assertNull("Should not have token when no auth", msg.token);
-
-        testChannel.close();
+    private void writeInbound(ControlMessage msg) {
+        wsChannel.writeInbound(new TextWebSocketFrame(gson.toJson(msg)));
+        wsChannel.runPendingTasks();
     }
 
     @Test
-    public void testPooledModeReceivesAuthorizedMessage() {
-        WsClientHandler handler = new WsClientHandler(
-                localChannel,
-                "www.example.com",
-                443,
-                config.proxyUid,
-                true  // isPooled
-        );
+    public void testNewConnectionWithAuthAuthorizesThenConnects() {
+        wsChannel = new EmbeddedChannel(
+                new WsProxyControlCodec(),
+                new WsClientHandler(localChannel, "www.example.com", 443, SECRET, false, null));
 
-        EmbeddedChannel testChannel = new EmbeddedChannel(new WsProxyControlCodec(), handler);
+        assertNull("New authenticated connection must wait for hello", readOutbound());
 
-        // Read the connect request that was sent
-        readOutbound(testChannel);
+        ControlMessage hello = new ControlMessage();
+        hello.type = "hello";
+        hello.action = "hs256";
+        hello.token = Base64.getEncoder().encodeToString(new byte[32]);
+        writeInbound(hello);
 
-        // Simulate receiving "authorized" message from server
+        ControlMessage authorization = readOutbound();
+        assertNotNull("Should send authorization first", authorization);
+        assertEquals("authorization", authorization.type);
+        assertNotNull("Authorization should carry token", authorization.token);
+        assertNull("Should not send connect before authorization", readOutbound());
+
         ControlMessage authorized = new ControlMessage();
         authorized.type = "authorized";
+        writeInbound(authorized);
 
-        writeInbound(testChannel,  authorized);
-
-        // Handler should process it without error
-        // Channel should still be active
-        assertTrue("Channel should remain active", testChannel.isActive());
-
-        testChannel.close();
+        ControlMessage connect = readOutbound();
+        assertNotNull("Should send connect after authorization", connect);
+        assertEquals("request", connect.type);
+        assertEquals("connect", connect.action);
+        assertEquals("www.example.com", connect.address);
+        assertEquals(Integer.valueOf(443), connect.port);
+        assertNull("Authorized connection must not carry per-request token", connect.token);
     }
 
     @Test
-    public void testResponseMessageHandling() {
-        WsClientHandler handler = new WsClientHandler(
-                localChannel,
-                "www.example.com",
-                443,
-                config.proxyUid,
-                true  // isPooled
-        );
-
-        EmbeddedChannel testChannel = new EmbeddedChannel(new WsProxyControlCodec(), handler);
-        readOutbound(testChannel); // Clear connect message
-
-        // Simulate server response
-        ControlMessage response = new ControlMessage();
-        response.type = "response";
-        response.action = "success"; // Use "success" as per ControlMessage protocol
-
-        writeInbound(testChannel,  response);
-
-        // Handler should process response
-        assertTrue("Channel should remain active on success", testChannel.isActive());
-
-        testChannel.close();
-    }
-
-    @Test
-    public void testRejectResponseClosesConnection() {
-        WsClientHandler handler = new WsClientHandler(
-                localChannel,
-                "www.example.com",
-                443,
-                config.proxyUid,
-                true  // isPooled
-        );
-
-        // Add a handler to capture user events - must be AFTER the handler in the pipeline
-        final AtomicReference<Object> capturedEvent = new AtomicReference<>();
-        ChannelInboundHandlerAdapter eventCapture = new ChannelInboundHandlerAdapter() {
-            @Override
-            public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
-                capturedEvent.set(evt);
-                ctx.fireUserEventTriggered(evt); // Propagate the event
-            }
-        };
-
-        EmbeddedChannel testChannel = new EmbeddedChannel(
+    public void testReusedConnectionConnectsDirectly() {
+        wsChannel = new EmbeddedChannel(
                 new WsProxyControlCodec(),
-                handler,
-                eventCapture  // Place after handler to catch events fired by handler
-        );
+                new WsClientHandler(localChannel, "www.example.com", 443, SECRET, true, null));
 
-        readOutbound(testChannel); // Clear connect message
+        ControlMessage connect = readOutbound();
+        assertNotNull("Reused connection should send connect immediately", connect);
+        assertEquals("request", connect.type);
+        assertEquals("connect", connect.action);
+        assertNull("Reused connection should not carry token", connect.token);
+    }
 
-        // Simulate server reject response
-        ControlMessage response = new ControlMessage();
-        response.type = "response";
-        response.action = "reject";
+    @Test
+    public void testNewConnectionWithoutAuthConnectsDirectly() {
+        wsChannel = new EmbeddedChannel(
+                new WsProxyControlCodec(),
+                new WsClientHandler(localChannel, "www.example.com", 443, null, false, null));
 
-        writeInbound(testChannel,  response);
-        testChannel.runPendingTasks();
+        ControlMessage connect = readOutbound();
+        assertNotNull("No auth connection should send connect immediately", connect);
+        assertEquals("connect", connect.action);
+        assertNull(connect.token);
 
-        // Debug: print captured event
-        System.out.println("Captured event: " + capturedEvent.get());
+        // hello arriving later must not trigger a second connect
+        ControlMessage hello = new ControlMessage();
+        hello.type = "hello";
+        writeInbound(hello);
+        assertNull("hello must not produce another connect", readOutbound());
+    }
 
-        // Verify REMOTE_FAILED event was triggered
-        assertNotNull("Should capture an event", capturedEvent.get());
-        assertEquals("Should trigger REMOTE_FAILED event",
-                     WslLocal.RemoteStateEvent.REMOTE_FAILED,
-                     capturedEvent.get());
+    @Test
+    public void testSuccessEstablishesTunnel() {
+        wsChannel = new EmbeddedChannel(
+                new WsProxyControlCodec(),
+                new WsClientHandler(localChannel, "www.example.com", 443, null, false, null));
+        assertNotNull(readOutbound());
 
-        // Verify an empty buffer was written (before close)
-        ByteBuf buf = testChannel.readOutbound();
-        assertNotNull("Should write empty buffer before close", buf);
-        assertEquals("Buffer should be empty", 0, buf.readableBytes());
-        buf.release();
+        ControlMessage success = new ControlMessage();
+        success.type = "response";
+        success.action = "success";
+        writeInbound(success);
 
-        testChannel.close();
+        assertTrue("Channel should stay active after success", wsChannel.isActive());
+        assertNotNull("Should install WebSocket to raw handler",
+                wsChannel.pipeline().get(WsProxyWsToRaw.class));
+        assertEquals(Boolean.TRUE, wsChannel.attr(WsClientHandler.ATTR_ESTABLISHED).get());
     }
 }

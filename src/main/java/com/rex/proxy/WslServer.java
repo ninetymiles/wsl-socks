@@ -45,6 +45,7 @@ public class WslServer {
         public String sslKeyPassword; // Leave it null if key not encrypted
         public String proxyUid; // Leave it null if you do not need auth
         public String proxyPath; // Leave it null if accept all http path upgrading
+        public Integer serverIdleSeconds = 3600; // Close an idle WebSocket after this, 0 disables
         public Configuration() {
         }
         public Configuration(int port) {
@@ -99,6 +100,7 @@ public class WslServer {
         if (conf.sslKeyPassword != null) mConfig.sslKeyPassword = conf.sslKeyPassword;
         if (conf.proxyUid != null) mConfig.proxyUid = conf.proxyUid;
         if (conf.proxyPath != null) mConfig.proxyPath = conf.proxyPath;
+        if (conf.serverIdleSeconds != null) mConfig.serverIdleSeconds = conf.serverIdleSeconds;
         return this;
     }
 
@@ -109,6 +111,12 @@ public class WslServer {
         if (mChannelFuture != null) {
             sLogger.warn("already started");
             return this;
+        }
+
+        // The client recycles an idle pooled tunnel after 900 seconds by default.
+        // A shorter server timeout would close a tunnel the client still considers reusable.
+        if (mConfig.serverIdleSeconds != 0 && mConfig.serverIdleSeconds <= 900) {
+            sLogger.warn("serverIdleSeconds={} should be greater than the client pool idle 900s", mConfig.serverIdleSeconds);
         }
 
         SslContext sslContext = null; // Make sure always update it

@@ -1,38 +1,48 @@
 package com.rex.proxy.websocket;
 
 import com.rex.proxy.WslLocal;
+import com.rex.proxy.websocket.control.WsProxyControlCodec;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.*;
 import io.netty.channel.pool.AbstractChannelPoolHandler;
 import io.netty.channel.pool.ChannelHealthChecker;
-import io.netty.channel.pool.SimpleChannelPool;
+import io.netty.channel.pool.FixedChannelPool;
+import io.netty.channel.pool.FixedChannelPool.AcquireTimeoutAction;
 import io.netty.channel.socket.nio.NioSocketChannel;
+import io.netty.util.AttributeKey;
 import io.netty.util.concurrent.Future;
+import io.netty.util.concurrent.ImmediateEventExecutor;
+import io.netty.util.concurrent.Promise;
+import io.netty.util.concurrent.ScheduledFuture;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.InetSocketAddress;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Manages WebSocket connection pools for different target addresses.
- * Each target address (host:port) has its own connection pool.
- * Connections are reused to avoid the overhead of TLS and WebSocket handshakes.
+ * Manages one global WebSocket connection pool towards the proxy server.
+ * A pooled connection can serve any target, the target address is only carried in the connect message.
  */
 public class WebSocketChannelPoolManager {
 
     private static final Logger sLogger = LoggerFactory.getLogger(WebSocketChannelPoolManager.class);
 
     // Pool configuration
-    private static final int MAX_PENDING_ACQUIRES = 100;
-    private static final long ACQUIRE_TIMEOUT_MILLIS = 10000; // 10 seconds
-    private static final long IDLE_TIMEOUT_SECONDS = 900; // 15 minutes
+    private static final int POOL_MAX_PENDING_ACQUIRES = 100;
+    private static final long POOL_ACQUIRE_TIMEOUT_MILLIS = 10000; // 10 seconds
+
+    static final AttributeKey<Boolean> ATTR_REUSED = AttributeKey.valueOf("ws.pool.reused");
+    private static final AttributeKey<Boolean> ATTR_USED = AttributeKey.valueOf("ws.pool.used");
+    private static final AttributeKey<ScheduledFuture<?>> ATTR_LEASE = AttributeKey.valueOf("ws.pool.lease");
 
     // Singleton instance
     private static volatile WebSocketChannelPoolManager sInstance;
 
-    // Map from "host:port" to connection pool
-    private final ConcurrentHashMap<String, SimpleChannelPool> mPoolMap = new ConcurrentHashMap<>();
+    private WslLocal.Configuration mConfig;
+    private FixedChannelPool mPool;
+    private int mIdleSeconds;
 
     private WebSocketChannelPoolManager() {
         sLogger.trace("<init>");
@@ -53,57 +63,14 @@ public class WebSocketChannelPoolManager {
     }
 
     /**
-     * Acquire a WebSocket channel from the pool.
-     * If no idle connection exists, a new one will be created.
-     *
-     * @param dstAddr Destination address for logging
-     * @param dstPort Destination port for logging
-     * @param localCtx The local socket context (SOCKS or HTTP)
-     * @param config WslLocal configuration
-     * @return Future that will be notified when a channel is acquired
+     * Create the fixed pool. Called by {@link WslLocal#start()}, the pool uses its worker group.
      */
-    public Future<Channel> acquire(String dstAddr, int dstPort, ChannelHandlerContext localCtx, WslLocal.Configuration config) {
-        String poolKey = getPoolKey(dstAddr, dstPort);
-        sLogger.debug("Acquire channel for {} from pool {}", dstAddr + ":" + dstPort, poolKey);
+    public synchronized void init(WslLocal.Configuration config, EventLoopGroup group) {
+        shutdown();
 
-        SimpleChannelPool pool = mPoolMap.computeIfAbsent(poolKey, key -> createPool(config, localCtx));
-        return pool.acquire();
-    }
+        mConfig = config;
+        mIdleSeconds = config.poolIdleSeconds;
 
-    /**
-     * Release a WebSocket channel back to the pool.
-     * The channel will be cleaned up and kept alive for reuse.
-     *
-     * @param channel The WebSocket channel to release
-     * @param dstAddr Destination address for pool lookup
-     * @param dstPort Destination port for pool lookup
-     */
-    public void release(Channel channel, String dstAddr, int dstPort) {
-        String poolKey = getPoolKey(dstAddr, dstPort);
-        SimpleChannelPool pool = mPoolMap.get(poolKey);
-
-        if (pool != null && channel != null && channel.isActive()) {
-            sLogger.debug("Release channel {} to pool {}", channel, poolKey);
-
-            // Clean up business handlers before returning to pool
-            cleanupChannel(channel);
-
-            pool.release(channel);
-        } else {
-            sLogger.warn("No pool found for {} or channel inactive, closing channel", poolKey);
-            if (channel != null && channel.isActive()) {
-                channel.close();
-            }
-        }
-    }
-
-    /**
-     * Create a new connection pool for a specific target address
-     */
-    private SimpleChannelPool createPool(WslLocal.Configuration config, ChannelHandlerContext ctx) {
-        sLogger.info("Create new connection pool");
-
-        // Determine actual connection address
         String wsHost = config.proxyUri.getHost();
         int wsPort = config.proxyUri.getPort();
         if (wsPort == -1) {
@@ -113,107 +80,173 @@ public class WebSocketChannelPoolManager {
                 wsPort = 80;
             }
         }
-
         InetSocketAddress serverAddress = InetSocketAddress.createUnresolved(wsHost, wsPort);
-        EventLoop eventLoop = ctx.channel().eventLoop();
 
         Bootstrap bootstrap = new Bootstrap()
-                .group(eventLoop)
+                .group(group)
                 .channel(NioSocketChannel.class)
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 15000)
                 .option(ChannelOption.SO_KEEPALIVE, true)
                 .remoteAddress(serverAddress);
 
-        // Pool handler - manages channel initialization and cleanup
         AbstractChannelPoolHandler poolHandler = new AbstractChannelPoolHandler() {
             @Override
             public void channelCreated(Channel ch) throws Exception {
                 sLogger.debug("Create new WebSocket channel {}", ch);
+                new PooledWsClientInitializer(mConfig).initChannel((io.netty.channel.socket.SocketChannel) ch);
 
-                // Initialize the WebSocket connection using pooled initializer
-                PooledWsClientInitializer initializer = new PooledWsClientInitializer(config);
-                initializer.initChannel((io.netty.channel.socket.SocketChannel) ch);
-
-                // Add idle timeout handler (15 minutes)
-                ch.pipeline().addFirst("idleHandler", new IdleWebSocketHandler(IDLE_TIMEOUT_SECONDS));
+                // FixedChannelPool only returns a permit on release(), so a channel closed by any
+                // handler while acquired must be released to avoid leaking a permit forever.
+                // SimpleChannelPool clears the pool key atomically, so a second release is a no-op.
+                ch.closeFuture().addListener(future -> {
+                    final FixedChannelPool pool = mPool;
+                    if (pool != null) {
+                        pool.release(ch);
+                    }
+                });
             }
 
             @Override
             public void channelAcquired(Channel ch) throws Exception {
-                sLogger.debug("Acquired channel {} from pool", ch);
+                ScheduledFuture<?> lease = ch.attr(ATTR_LEASE).getAndSet(null);
+                if (lease != null) {
+                    lease.cancel(false);
+                }
+                boolean reused = Boolean.TRUE.equals(ch.attr(ATTR_USED).get());
+                ch.attr(ATTR_USED).set(true);
+                ch.attr(ATTR_REUSED).set(reused);
+                sLogger.debug("Acquired channel {} from pool, reused={}", ch, reused);
             }
 
             @Override
             public void channelReleased(Channel ch) throws Exception {
+                if (mIdleSeconds > 0) {
+                    ScheduledFuture<?> lease = ch.eventLoop().schedule(
+                            () -> ch.close(), mIdleSeconds, TimeUnit.SECONDS);
+                    ch.attr(ATTR_LEASE).set(lease);
+                }
                 sLogger.debug("Released channel {} to pool", ch);
             }
         };
 
-        // Health checker - verifies channel is still usable
         ChannelHealthChecker healthChecker = channel -> {
-            boolean healthy = channel.isActive();
+            Promise<Channel> ready = channel.attr(PooledWsClientInitializer.ATTR_READY).get();
+            boolean healthy = channel.isActive() && ready != null && ready.isSuccess();
             sLogger.trace("Health check for channel {}: {}", channel, healthy);
             return channel.eventLoop().newSucceededFuture(healthy);
         };
 
-        return new SimpleChannelPool(bootstrap, poolHandler, healthChecker);
+        mPool = new FixedChannelPool(bootstrap, poolHandler, healthChecker,
+                AcquireTimeoutAction.FAIL, POOL_ACQUIRE_TIMEOUT_MILLIS,
+                mConfig.poolMaxConnections, POOL_MAX_PENDING_ACQUIRES);
+        sLogger.info("WebSocket pool created, maxConnections={}", mConfig.poolMaxConnections);
     }
 
     /**
-     * Clean up channel before returning to pool.
-     * Remove business-specific handlers but keep protocol handlers.
+     * Acquire a channel that finished the WebSocket handshake and is ready for a connect request.
      */
-    private void cleanupChannel(Channel channel) {
+    public Future<Channel> acquire() {
+        final FixedChannelPool pool = mPool;
+        if (pool == null) {
+            Promise<Channel> failed = ImmediateEventExecutor.INSTANCE.newPromise();
+            failed.setFailure(new IllegalStateException("WebSocket pool not initialized"));
+            return failed;
+        }
+
+        final Promise<Channel> result = ImmediateEventExecutor.INSTANCE.newPromise();
+        pool.acquire().addListener((Future<Channel> future) -> {
+            if (!future.isSuccess()) {
+                result.tryFailure(future.cause());
+                return;
+            }
+
+            final Channel channel = future.getNow();
+            Promise<Channel> ready = channel.attr(PooledWsClientInitializer.ATTR_READY).get();
+            if (ready == null) {
+                result.tryFailure(new IllegalStateException("Pooled channel without handshake promise"));
+                channel.close();
+                return;
+            }
+
+            if (ready.isDone()) {
+                if (ready.isSuccess()) {
+                    result.trySuccess(channel);
+                } else {
+                    result.tryFailure(ready.cause());
+                    channel.close();
+                }
+                return;
+            }
+
+            ready.addListener((Future<Channel> handshake) -> {
+                if (handshake.isSuccess()) {
+                    result.trySuccess(channel);
+                } else {
+                    result.tryFailure(handshake.cause());
+                    channel.close();
+                }
+            });
+        });
+        return result;
+    }
+
+    /**
+     * Reset the channel to the reusable protocol state and put it back, close it when that fails.
+     */
+    public void release(final Channel channel) {
+        if (channel == null) {
+            return;
+        }
+        channel.eventLoop().execute(() -> release0(channel));
+    }
+
+    private void release0(Channel channel) {
+        final FixedChannelPool pool = mPool;
+        if (pool == null) {
+            channel.close();
+            return;
+        }
+        if (!channel.isActive()) {
+            channel.close();
+            return;
+        }
+
+        ChannelHandlerContext boundary = channel.pipeline().context(WsProxyControlCodec.class);
+        if (boundary == null) {
+            sLogger.warn("Release channel {} without control codec, closing", channel);
+            channel.close();
+            return;
+        }
+
+        // Remove everything after the control codec, it is the boundary of tunnel level handlers
         ChannelPipeline pipeline = channel.pipeline();
+        List<String> names = pipeline.names();
+        int boundaryIndex = names.indexOf(boundary.name());
 
-        // Remove business data forwarding handlers
-        if (pipeline.get(WsProxyWsToRaw.class) != null) {
-            sLogger.trace("Remove WsProxyWsToRaw from pipeline");
-            pipeline.remove(WsProxyWsToRaw.class);
+        // lastContext() is the last real handler, everything between it and the codec is tunnel level
+        int lastRealIndex = names.indexOf(pipeline.lastContext().name());
+        for (int index = lastRealIndex; index > boundaryIndex; index--) {
+            pipeline.remove(names.get(index));
         }
 
-        if (pipeline.get(WsProxyRawToWs.class) != null) {
-            sLogger.trace("Remove WsProxyRawToWs from pipeline");
-            pipeline.remove(WsProxyRawToWs.class);
+        // The control codec must be the last real handler, otherwise the channel is not reusable
+        if (pipeline.lastContext() != boundary || !channel.isActive()) {
+            sLogger.warn("Release channel {} with residual handlers {}, closing", channel, pipeline.names());
+            channel.close();
+            return;
         }
 
-        // Remove WsClientHandler if present
-        if (pipeline.get("wsClientHandler") != null) {
-            sLogger.trace("Remove WsClientHandler from pipeline");
-            pipeline.remove("wsClientHandler");
-        }
-
-        // Remove state handler if present
-        if (pipeline.get("stateHandler") != null) {
-            sLogger.trace("Remove stateHandler from pipeline");
-            pipeline.remove("stateHandler");
-        }
-
-        // Remove idle timeout handler (added in channelCreated, must be removed on release)
-        if (pipeline.get(IdleWebSocketHandler.class) != null) {
-            sLogger.trace("Remove IdleWebSocketHandler from pipeline");
-            pipeline.remove(IdleWebSocketHandler.class);
-        }
-
-        sLogger.trace("Channel cleaned, pipeline: {}", pipeline.names());
+        pool.release(channel);
     }
 
     /**
-     * Generate pool key from destination address
+     * Close the pool and release resources. Called by {@link WslLocal#stop()}.
      */
-    private String getPoolKey(String host, int port) {
-        return host + ":" + port;
-    }
-
-    /**
-     * Close all pools and release resources.
-     * Should be called on shutdown.
-     */
-    public void shutdown() {
-        sLogger.info("Shutting down all connection pools");
-        for (SimpleChannelPool pool : mPoolMap.values()) {
-            pool.close();
+    public synchronized void shutdown() {
+        if (mPool != null) {
+            sLogger.info("Shutting down connection pool");
+            mPool.close();
+            mPool = null;
         }
-        mPoolMap.clear();
     }
 }

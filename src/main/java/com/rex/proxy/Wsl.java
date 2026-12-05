@@ -112,6 +112,9 @@ public class Wsl {
             case "proxyPath":
                 serverConf.proxyPath = config.getProperty(name);
                 break;
+            case "serverIdleSeconds":
+                serverConf.serverIdleSeconds = Integer.parseInt(config.getProperty(name));
+                break;
             }
         }
         try {
@@ -154,6 +157,12 @@ public class Wsl {
                 break;
             case "proxyCertVerify":
                 localConf.proxyCertVerify = Boolean.parseBoolean(config.getProperty(name));
+                break;
+            case "poolMaxConnections":
+                localConf.poolMaxConnections = Integer.parseInt(config.getProperty(name));
+                break;
+            case "poolIdleSeconds":
+                localConf.poolIdleSeconds = Integer.parseInt(config.getProperty(name));
                 break;
             }
         }

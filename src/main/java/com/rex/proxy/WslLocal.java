@@ -2,6 +2,7 @@ package com.rex.proxy;
 
 import com.rex.proxy.http.HttpServerInitializer;
 import com.rex.proxy.socks.SocksServerInitializer;
+import com.rex.proxy.websocket.WebSocketChannelPoolManager;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelInitializer;
@@ -43,6 +44,8 @@ public class WslLocal {
         public URI proxyUri;
         public String proxyUid;
         public Boolean proxyCertVerify; // Only works for WSS scheme
+        public Integer poolMaxConnections = 256; // Maximum pooled WebSocket connections
+        public Integer poolIdleSeconds = 900; // Recycle an idle pooled connection after this, 0 disables
         public SocketCallback callback;
         public Configuration() {
         }
@@ -83,6 +86,8 @@ public class WslLocal {
         if (conf.proxyUri != null) mConfig.proxyUri = conf.proxyUri;
         if (conf.proxyUid != null) mConfig.proxyUid = conf.proxyUid;
         if (conf.proxyCertVerify != null) mConfig.proxyCertVerify = conf.proxyCertVerify;
+        if (conf.poolMaxConnections != null) mConfig.poolMaxConnections = conf.poolMaxConnections;
+        if (conf.poolIdleSeconds != null) mConfig.poolIdleSeconds = conf.poolIdleSeconds;
         if (conf.callback != null) mConfig.callback = conf.callback;
         return this;
     }
@@ -120,6 +125,9 @@ public class WslLocal {
                 return this;
             }
             sLogger.trace("scheme:{} host:{} port:{}", scheme, host, port);
+
+            // The pool is owned by the local proxy lifecycle and uses its worker group
+            WebSocketChannelPoolManager.getInstance().init(mConfig, mWorkerGroup);
         }
 
         ChannelInitializer<SocketChannel> childHandler;
@@ -150,6 +158,7 @@ public class WslLocal {
      */
     synchronized public WslLocal stop() {
         sLogger.info("stop");
+        WebSocketChannelPoolManager.getInstance().shutdown();
         if (mChannelFuture == null) {
             sLogger.warn("not started");
             return this;

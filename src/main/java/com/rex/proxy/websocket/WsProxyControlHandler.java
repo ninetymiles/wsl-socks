@@ -8,12 +8,15 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
+import io.netty.handler.timeout.IdleStateEvent;
+import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.AttributeKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Base64;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A websocket proxy connection handler.
@@ -28,6 +31,15 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
     // Channel attribute to track authorization state
     private static final AttributeKey<Boolean> ATTR_AUTHORIZED = AttributeKey.valueOf("ws.authorized");
     private static final AttributeKey<byte[]> ATTR_NONCE = AttributeKey.valueOf("ws.nonce");
+
+    // Current target connection of this WebSocket tunnel, null when no target is active
+    private static final AttributeKey<Channel> ATTR_TARGET = AttributeKey.valueOf("ws.target");
+
+    // Monotonic per-WebSocket generation, used to invalidate late connect responses
+    private static final AttributeKey<AtomicInteger> ATTR_GENERATION = AttributeKey.valueOf("ws.generation");
+
+    // Close an orphan target connection that received no traffic for a long time
+    private static final int TARGET_IDLE_SECONDS = 900;
 
     private final EventLoopGroup mWorkerGroup;
     private final WslServer.Configuration mConfig;
@@ -49,100 +61,121 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
         }
 
         if ("request".equalsIgnoreCase(msg.type) && "connect".equalsIgnoreCase(msg.action)) {
-            // Check if authentication is required
-            if (mConfig.proxyUid != null) {
-                Boolean authorized = ctx.channel().attr(ATTR_AUTHORIZED).get();
-
-                // If connection is already authorized (new protocol), skip token validation
-                if (Boolean.TRUE.equals(authorized)) {
-                    sLogger.debug("Connection already authorized, skipping token validation");
-                } else {
-                    // Legacy mode or first request: validate token in request
-                    byte[] nonce = ctx.channel().attr(ATTR_NONCE).get();
-                    String credential = new ControlAuthBuilder()
-                            .setSecret(mConfig.proxyUid)
-                            .setNonce(nonce)
-                            .setAddress(msg.address)
-                            .setPort(msg.port)
-                            .build();
-                    if (!credential.equals(msg.token)) {
-                        sLogger.debug("reject proxy {} to address={} port={}", ctx.channel().remoteAddress(), msg.address, msg.port);
-
-                        ControlMessage resp = new ControlMessage();
-                        resp.type = "response";
-                        resp.action = "reject";
-                        ctx.writeAndFlush(resp).addListener(ChannelFutureListener.CLOSE);
-                        return;
-                    }
-                }
-            }
-
-            sLogger.info("proxy to {}:{}", msg.address, msg.port);
-
-            // Support connection reuse: remove old handler if exists
-            // This allows the same WebSocket connection to be reused for different requests
-            if (ctx.pipeline().get(WsProxyWsToRaw.class) != null) {
-                sLogger.debug("Remove old WsProxyWsToRaw handler for connection reuse");
-                ctx.pipeline().remove(WsProxyWsToRaw.class);
-            }
-
-            new Bootstrap()
-                    .group(mWorkerGroup)
-                    .channel(NioSocketChannel.class)
-                    .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 15000) // Add connection timeout
-                    .option(ChannelOption.SO_KEEPALIVE, true) // Enable TCP keepalive
-                    .handler(new ChannelInitializer<SocketChannel>() {
-                        @Override
-                        protected void initChannel(SocketChannel ch) throws Exception {
-                            // XXX: ch.remoteAddress always null here
-                            // connect future will get valid remote address
-                            sLogger.trace("proxy {} - {}", ctx.channel().remoteAddress(), ch.remoteAddress());
-                            //ch.pipeline().addLast(new LoggingHandler(LogLevel.DEBUG)); // Print data in tunnel
-                            ch.pipeline().addLast(new WsProxyRawToWs(ctx.channel()));
-                            ctx.pipeline().addLast(new WsProxyWsToRaw(ch));
-
-                            // Monitor remote socket closure to clean up handlers
-                            ch.closeFuture().addListener(new ChannelFutureListener() {
-                                @Override
-                                public void operationComplete(ChannelFuture future) throws Exception {
-                                    sLogger.debug("Remote socket closed {}, cleaning up handlers", future.channel());
-                                    // Remove the handler from WebSocket pipeline when remote closes
-                                    if (ctx.pipeline().get(WsProxyWsToRaw.class) != null) {
-                                        ctx.pipeline().remove(WsProxyWsToRaw.class);
-                                    }
-                                }
-                            });
-                        }
-                    })
-                    .connect(msg.address, msg.port)
-                    .addListener(new ChannelFutureListener() {
-                        @Override
-                        public void operationComplete(ChannelFuture future) throws Exception {
-                            // sLogger.trace("future={} channel={}", future, future.channel());
-                            sLogger.debug("proxy connect {} {}", future.channel().remoteAddress(), future.isSuccess() ? "success" : "failure");
-                            if (! ctx.channel().isActive()) {
-                                return;
-                            }
-
-                            if (future.isSuccess()) {
-                                ControlMessage msg = new ControlMessage();
-                                msg.type = "response";
-                                msg.action = "success";
-                                ctx.writeAndFlush(msg);
-                            } else {
-                                ControlMessage msg = new ControlMessage();
-                                msg.type = "response";
-                                msg.action = "failure";
-                                ctx.writeAndFlush(msg).addListener(ChannelFutureListener.CLOSE);
-                            }
-                        }
-                    });
+            handleConnect(ctx, msg);
+        } else if ("request".equalsIgnoreCase(msg.type) && "disconnect".equalsIgnoreCase(msg.action)) {
+            sLogger.debug("disconnect target of {}", ctx.channel().remoteAddress());
+            closeTarget(ctx);
         } else if ("request".equalsIgnoreCase(msg.type) && "echo".equalsIgnoreCase(msg.action)) {
             msg.type = "response";
             ctx.writeAndFlush(msg);
         } else {
             sLogger.warn("Not supported message:{}", msg);
         }
+    }
+
+    private void handleConnect(ChannelHandlerContext ctx, ControlMessage msg) {
+        // Check if authentication is required
+        if (mConfig.proxyUid != null) {
+            Boolean authorized = ctx.channel().attr(ATTR_AUTHORIZED).get();
+
+            // If connection is already authorized (new protocol), skip token validation
+            if (Boolean.TRUE.equals(authorized)) {
+                sLogger.debug("Connection already authorized, skipping token validation");
+            } else {
+                // Legacy mode or first request: validate token in request
+                byte[] nonce = ctx.channel().attr(ATTR_NONCE).get();
+                String credential = new ControlAuthBuilder()
+                        .setSecret(mConfig.proxyUid)
+                        .setNonce(nonce)
+                        .setAddress(msg.address)
+                        .setPort(msg.port)
+                        .build();
+                if (!credential.equals(msg.token)) {
+                    sLogger.debug("reject proxy {} to address={} port={}", ctx.channel().remoteAddress(), msg.address, msg.port);
+
+                    ControlMessage resp = new ControlMessage();
+                    resp.type = "response";
+                    resp.action = "reject";
+                    ctx.writeAndFlush(resp).addListener(ChannelFutureListener.CLOSE);
+                    return;
+                }
+            }
+        }
+
+        sLogger.info("proxy to {}:{}", msg.address, msg.port);
+
+        // A WebSocket may be reused for another target. Close the previous target and
+        // invalidate any in-flight connect before starting a new one.
+        closeTarget(ctx);
+        final int gen = generation(ctx).incrementAndGet();
+
+        new Bootstrap()
+                .group(mWorkerGroup)
+                .channel(NioSocketChannel.class)
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 15000) // Add connection timeout
+                .option(ChannelOption.SO_KEEPALIVE, true) // Enable TCP keepalive
+                .handler(new ChannelInitializer<SocketChannel>() {
+                    @Override
+                    protected void initChannel(SocketChannel ch) throws Exception {
+                        // XXX: ch.remoteAddress always null here
+                        // connect future will get valid remote address
+                        sLogger.trace("proxy {} - {}", ctx.channel().remoteAddress(), ch.remoteAddress());
+                        ch.pipeline().addLast(new IdleStateHandler(0, 0, TARGET_IDLE_SECONDS) {
+                            @Override
+                            protected void channelIdle(ChannelHandlerContext targetCtx, IdleStateEvent evt) throws Exception {
+                                sLogger.debug("target idle timeout {}, closing", targetCtx.channel().remoteAddress());
+                                targetCtx.close();
+                            }
+                        });
+                        ch.pipeline().addLast(new WsProxyRawToWs(ctx.channel()));
+
+                        ch.closeFuture().addListener(new ChannelFutureListener() {
+                            @Override
+                            public void operationComplete(ChannelFuture future) throws Exception {
+                                onTargetClosed(ctx, ch, gen);
+                            }
+                        });
+                    }
+                })
+                .connect(msg.address, msg.port)
+                .addListener(new ChannelFutureListener() {
+                    @Override
+                    public void operationComplete(ChannelFuture future) throws Exception {
+                        Channel target = future.channel();
+                        if (!future.isSuccess()) {
+                            sLogger.debug("proxy connect {}:{} failure - {}", msg.address, msg.port,
+                                    future.cause() == null ? "null" : future.cause().toString());
+                            if (ctx.channel().isActive()) {
+                                ControlMessage resp = new ControlMessage();
+                                resp.type = "response";
+                                resp.action = "failure";
+                                ctx.writeAndFlush(resp).addListener(ChannelFutureListener.CLOSE);
+                            }
+                            return;
+                        }
+
+                        // Switch back to the WebSocket event loop before mutating its pipeline
+                        ctx.channel().eventLoop().execute(new Runnable() {
+                            @Override
+                            public void run() {
+                                // Generation changed or channel is gone, the target must not be attached
+                                if (generation(ctx).get() != gen || !ctx.channel().isActive() || !target.isActive()) {
+                                    target.close();
+                                    return;
+                                }
+
+                                ctx.channel().attr(ATTR_TARGET).set(target);
+                                ctx.pipeline().addLast(new WsProxyWsToRaw(target));
+
+                                ControlMessage resp = new ControlMessage();
+                                resp.type = "response";
+                                resp.action = "success";
+                                ctx.writeAndFlush(resp);
+                                sLogger.debug("proxy connect {}:{} success, remote={}", msg.address, msg.port, target.remoteAddress());
+                            }
+                        });
+                    }
+                });
     }
 
     @Override
@@ -155,6 +188,8 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
         new Random().nextBytes(nonce);
         ctx.channel().attr(ATTR_NONCE).set(nonce);
         ctx.channel().attr(ATTR_AUTHORIZED).set(false);
+        ctx.channel().attr(ATTR_GENERATION).set(new AtomicInteger());
+        ctx.channel().attr(ATTR_TARGET).set(null);
 
         ControlMessage msg = new ControlMessage();
         msg.type = "hello";
@@ -167,6 +202,62 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
         ctx.channel()
                 .closeFuture()
                 .addListener(mCloseListener);
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        closeTarget(ctx);
+        super.channelInactive(ctx);
+    }
+
+    /**
+     * Close the current target connection and remove its forwarding handlers.
+     * Also invalidates the current generation so a late connect response is dropped.
+     */
+    private void closeTarget(ChannelHandlerContext ctx) {
+        generation(ctx).incrementAndGet();
+
+        final Channel target = ctx.channel().attr(ATTR_TARGET).getAndSet(null);
+        if (target != null) {
+            target.eventLoop().execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (target.pipeline().get(WsProxyRawToWs.class) != null) {
+                        target.pipeline().remove(WsProxyRawToWs.class);
+                    }
+                    target.close();
+                }
+            });
+        }
+
+        if (ctx.pipeline().get(WsProxyWsToRaw.class) != null) {
+            ctx.pipeline().remove(WsProxyWsToRaw.class);
+        }
+    }
+
+    /**
+     * Remove the WebSocket side handler when the target socket is closed by peer.
+     * Ignored when the generation advanced, so an old target never disturbs a new tunnel.
+     */
+    private void onTargetClosed(final ChannelHandlerContext ctx, final Channel target, final int gen) {
+        ctx.channel().eventLoop().execute(new Runnable() {
+            @Override
+            public void run() {
+                if (generation(ctx).get() != gen) {
+                    return;
+                }
+                if (ctx.channel().attr(ATTR_TARGET).get() == target) {
+                    ctx.channel().attr(ATTR_TARGET).set(null);
+                    if (ctx.pipeline().get(WsProxyWsToRaw.class) != null) {
+                        ctx.pipeline().remove(WsProxyWsToRaw.class);
+                    }
+                }
+            }
+        });
+    }
+
+    private static AtomicInteger generation(ChannelHandlerContext ctx) {
+        return ctx.channel().attr(ATTR_GENERATION).get();
     }
 
     /**

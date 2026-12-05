@@ -3,6 +3,7 @@ package com.rex.proxy.http;
 import com.google.gson.Gson;
 import com.rex.proxy.WslLocal;
 import com.rex.proxy.utils.EchoServer;
+import com.rex.proxy.websocket.WebSocketChannelPoolManager;
 import com.rex.proxy.websocket.control.ControlMessage;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -119,58 +120,56 @@ public class HttpServerPathInterceptorTest {
         WslLocal.Configuration config = new WslLocal.Configuration();
         config.proxyUri = new URI("ws://localhost:" + server.getPort());
         EventLoopGroup group = new NioEventLoopGroup();
-        EmbeddedChannel channel = new EmbeddedChannel();
-        channel.pipeline()
-                .addLast(new HttpServerPathInterceptor(config).group(group));
-
-        String targetHost = "some.host";
-        int targetPort = 12345;
-        FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.CONNECT, targetHost + ":" + targetPort);
-        request.headers().set("HOST", targetHost);
-        sLogger.trace("Send request to proxy server");
-        channel.writeInbound(request);
-
-        // Wait for WebSocket connection to be established (PooledWebSocketConnector is async)
-        Thread.sleep(500);
-
-        ArgumentCaptor<WebSocket> ws = ArgumentCaptor.forClass(WebSocket.class);
+        WebSocketChannelPoolManager.getInstance().init(config, group);
         try {
+            EmbeddedChannel channel = new EmbeddedChannel();
+            channel.pipeline()
+                    .addLast(new HttpServerPathInterceptor(config).group(group));
+
+            String targetHost = "some.host";
+            int targetPort = 12345;
+            FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.CONNECT, targetHost + ":" + targetPort);
+            request.headers().set("HOST", targetHost);
+            sLogger.trace("Send request to proxy server");
+            channel.writeInbound(request);
+
+            // Wait for WebSocket connection to be established (PooledWebSocketConnector is async)
+            Thread.sleep(500);
+
+            ArgumentCaptor<WebSocket> ws = ArgumentCaptor.forClass(WebSocket.class);
             verify(listener, timeout(10000)).onOpen(ws.capture(), any());
-        } catch (AssertionError e) {
-            // If connection fails due to pool/setup issues, this is expected in some test environments
-            sLogger.warn("WebSocket onOpen not received within timeout - this may be expected in test environment");
-            // Run pending tasks to allow any async operations to complete
-            channel.runPendingTasks();
-            return;
+
+            // WslServer handshake without auth
+            ControlMessage msg = new ControlMessage();
+            msg.type = "hello";
+            ws.getValue().send(gson.toJson(msg));
+
+            // WslLocal request tunnel to target address
+            ArgumentCaptor<String> ack = ArgumentCaptor.forClass(String.class);
+            verify(listener, timeout(10000)).onMessage(any(), ack.capture());
+            msg = gson.fromJson(ack.getAllValues().get(0), ControlMessage.class);
+            assertEquals("request", msg.type);
+            assertEquals("connect", msg.action);
+            assertEquals(targetHost, msg.address);
+            assertEquals(Integer.valueOf(targetPort), msg.port);
+
+            // WslServer accept the request to allow WslLocal set up the bridge
+            msg = new ControlMessage();
+            msg.type = "response";
+            msg.action = "success";
+            ws.getValue().send(gson.toJson(msg));
+
+            Thread.sleep(1000); // Let server can handle the RemoteReady event and send response
+            sLogger.trace("Read response from proxy server");
+            FullHttpResponse response = channel.readOutbound();
+            assertEquals(200, response.status().code());
+        } finally {
+            WebSocketChannelPoolManager.getInstance().shutdown();
+            group.shutdownGracefully();
+
+            // Shutdown everything
+            server.close();
         }
-
-        // WslServer handshake without auth
-        ControlMessage msg = new ControlMessage();
-        msg.type = "hello";
-        ws.getValue().send(gson.toJson(msg));
-
-        // WslLocal request tunnel to target address
-        ArgumentCaptor<String> ack = ArgumentCaptor.forClass(String.class);
-        verify(listener, timeout(10000)).onMessage(any(), ack.capture());
-        msg = gson.fromJson(ack.getAllValues().get(0), ControlMessage.class);
-        assertEquals("request", msg.type);
-        assertEquals("connect", msg.action);
-        assertEquals(targetHost, msg.address);
-        assertEquals(Integer.valueOf(targetPort), msg.port);
-
-        // WslServer accept the request to allow WslLocal set up the bridge
-        msg = new ControlMessage();
-        msg.type = "response";
-        msg.action = "success";
-        ws.getValue().send(gson.toJson(msg));
-
-        Thread.sleep(1000); // Let server can handle the RemoteReady event and send response
-        sLogger.trace("Read response from proxy server");
-        FullHttpResponse response = channel.readOutbound();
-        assertEquals(200, response.status().code());
-
-        // Shutdown everything
-        server.close();
     }
 
     @Test

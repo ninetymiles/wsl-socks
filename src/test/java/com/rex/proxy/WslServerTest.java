@@ -31,6 +31,8 @@ import java.net.URLConnection;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -231,6 +233,53 @@ public class WslServerTest {
         assertEquals("echo", msg.action);
 
         server.stop();
+    }
+
+    @Test
+    public void testServerIdleTimeout() throws Exception {
+        WslServer.Configuration conf = new WslServer.Configuration("127.0.0.1", 0);
+        conf.serverIdleSeconds = 1;
+        WslServer server = new WslServer().config(conf).start();
+
+        CountDownLatch closed = new CountDownLatch(1);
+        WebSocket ws = openWebSocket(server.port(), closed);
+
+        assertTrue("Idle WebSocket should be closed", closed.await(5, TimeUnit.SECONDS));
+
+        ws.close(1000, "done");
+        server.stop();
+    }
+
+    @Test
+    public void testServerIdleDisabled() throws Exception {
+        WslServer.Configuration conf = new WslServer.Configuration("127.0.0.1", 0);
+        conf.serverIdleSeconds = 0;
+        WslServer server = new WslServer().config(conf).start();
+
+        CountDownLatch closed = new CountDownLatch(1);
+        WebSocket ws = openWebSocket(server.port(), closed);
+
+        assertFalse("Idle timeout disabled should keep the WebSocket", closed.await(2, TimeUnit.SECONDS));
+
+        ws.close(1000, "done");
+        server.stop();
+    }
+
+    private WebSocket openWebSocket(int port, CountDownLatch closed) {
+        WebSocketListener listener = new WebSocketListener() {
+            @Override
+            public void onClosed(@NotNull WebSocket webSocket, int code, @NotNull String reason) {
+                closed.countDown();
+            }
+
+            @Override
+            public void onFailure(@NotNull WebSocket webSocket, @NotNull Throwable t, Response response) {
+                closed.countDown();
+            }
+        };
+        return new OkHttpClient.Builder()
+                .build()
+                .newWebSocket(new Request.Builder().url("ws://127.0.0.1:" + port + "/").build(), listener);
     }
 
     @Test
