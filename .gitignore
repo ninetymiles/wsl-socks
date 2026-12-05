@@ -1,9 +1,9 @@
 .*
 *.iml
+AGENTS.local.md
 
 gradle.properties
 local.properties
-
 tag.txt
 
 /build
