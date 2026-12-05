@@ -48,7 +48,8 @@ public class WsClientInitializer extends ChannelInitializer<SocketChannel> {
                 }
                 mSslContext = builder.build();
             } catch (SSLException ex) {
-                sLogger.warn("Failed to init ssl\n", ex);
+                sLogger.warn("Failed to init ssl - {}", ex.getClass().getSimpleName());
+                sLogger.debug("Failed to init ssl", ex);
             }
         }
     }
@@ -81,7 +82,7 @@ public class WsClientInitializer extends ChannelInitializer<SocketChannel> {
                                     .addListener(new ChannelFutureListener() {
                                         @Override
                                         public void operationComplete(ChannelFuture future) throws Exception {
-                                            sLogger.warn("Remote connection lost {}", future.channel().remoteAddress());
+                                            sLogger.debug("Remote connection lost {}", future.channel().remoteAddress());
                                             if (mContext.channel().isActive()) {
                                                 mContext.writeAndFlush(Unpooled.EMPTY_BUFFER)
                                                         .addListener(ChannelFutureListener.CLOSE);
@@ -94,7 +95,7 @@ public class WsClientInitializer extends ChannelInitializer<SocketChannel> {
                                     .addListener(new ChannelFutureListener() {
                                         @Override
                                         public void operationComplete(ChannelFuture future) throws Exception {
-                                            sLogger.warn("Local connection lost {}", future.channel().remoteAddress());
+                                            sLogger.debug("Local connection lost {}", future.channel().remoteAddress());
                                             if (ctx.channel().isActive()) {
                                                 ctx.writeAndFlush(Unpooled.EMPTY_BUFFER)
                                                         .addListener(ChannelFutureListener.CLOSE);

@@ -40,7 +40,7 @@ public class WsProxyRawToWs extends SimpleChannelInboundHandler<ByteBuf> {
     @Override // SimpleChannelInboundHandler
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
         //sLogger.warn("RawToWs caught exception\n", cause);
-        sLogger.warn("{}", cause.toString());
+        sLogger.debug("{}", cause.toString());
 
         // Don't close the WebSocket when remote socket has exception
         // Just remove this handler from the pipeline to allow connection reuse

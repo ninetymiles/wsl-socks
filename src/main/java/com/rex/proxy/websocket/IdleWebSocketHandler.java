@@ -29,7 +29,7 @@ public class IdleWebSocketHandler extends IdleStateHandler {
 
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
-        sLogger.warn("IdleWebSocketHandler exception: {}", cause.toString());
+        sLogger.debug("IdleWebSocketHandler exception: {}", cause.toString());
         ctx.close();
     }
 }

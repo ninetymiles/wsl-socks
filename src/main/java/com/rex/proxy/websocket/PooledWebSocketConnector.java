@@ -80,7 +80,7 @@ public class PooledWebSocketConnector {
                 wsChannel.closeFuture().addListener(new ChannelFutureListener() {
                     @Override
                     public void operationComplete(ChannelFuture future) throws Exception {
-                        sLogger.warn("WebSocket connection lost {}", future.channel().remoteAddress());
+                        sLogger.debug("WebSocket connection lost {}", future.channel().remoteAddress());
                         // Close local socket if it's still active
                         if (localCtx.channel().isActive()) {
                             localCtx.writeAndFlush(Unpooled.EMPTY_BUFFER)

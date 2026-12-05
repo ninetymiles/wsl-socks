@@ -37,8 +37,8 @@ public final class SocksBindInitializer extends ChannelInitializer<SocketChannel
                 .addLast(new IdleStateHandler(0, 0, 900) { // Neither read nor write for 15min
                     @Override
                     public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
-                        sLogger.debug("Idle connection {}", ctx.channel().remoteAddress());
                         if (evt instanceof IdleStateEvent) {
+                            sLogger.debug("Idle connection {}, closing", ctx.channel().remoteAddress());
                             ctx.close();
                         }
                     }

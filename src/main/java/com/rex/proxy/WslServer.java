@@ -120,7 +120,8 @@ public class WslServer {
                     sLogger.info("Cert s:{}", ((X509Certificate) cert).getSubjectX500Principal().getName());
                     sLogger.info("     i:{}", ((X509Certificate) cert).getIssuerX500Principal().getName());
                 } catch (FileNotFoundException | CertificateException e) {
-                    sLogger.warn("Failed to load certificate\n", e);
+                    sLogger.warn("Failed to load certificate - {}", e.getClass().getSimpleName());
+                    sLogger.debug("Failed to load certificate", e);
                 }
 
                 SslContextBuilder sslCtxBuilder = (mConfig.sslKeyPassword != null) ?
@@ -129,7 +130,8 @@ public class WslServer {
                 try {
                     sslContext = sslCtxBuilder.build();
                 } catch (SSLException ex) {
-                    sLogger.warn("Failed to init ssl\n", ex);
+                    sLogger.warn("Failed to init ssl - {}", ex.getClass().getSimpleName());
+                    sLogger.debug("Failed to init ssl", ex);
                 }
             } else {
                 try {
@@ -138,9 +140,11 @@ public class WslServer {
                     sLogger.info("     i:{}", ssc.cert().getIssuerX500Principal().getName());
                     sslContext = SslContextBuilder.forServer(ssc.key(), ssc.cert()).build();
                 } catch (CertificateException ex) {
-                    sLogger.warn("Failed to generate self-signed certificate\n", ex);
+                    sLogger.warn("Failed to generate self-signed certificate - {}", ex.getClass().getSimpleName());
+                    sLogger.debug("Failed to generate self-signed certificate", ex);
                 } catch (SSLException ex) {
-                    sLogger.warn("Failed to init ssl\n", ex);
+                    sLogger.warn("Failed to init ssl - {}", ex.getClass().getSimpleName());
+                    sLogger.debug("Failed to init ssl", ex);
                 }
             }
         }
@@ -158,7 +162,7 @@ public class WslServer {
                 .syncUninterruptibly();
 
         SocketAddress sockAddr = mChannelFuture.channel().localAddress();
-        sLogger.trace("started address=<{}>", sockAddr);
+        sLogger.info("Listening on {}", sockAddr);
         return this;
     }
 
@@ -166,7 +170,7 @@ public class WslServer {
      * Stop the proxy server
      */
     synchronized public WslServer stop() {
-        sLogger.trace("stop");
+        sLogger.info("Stopping server");
         if (mChannelFuture == null) {
             sLogger.warn("not started");
             return this;

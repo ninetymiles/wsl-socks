@@ -36,7 +36,7 @@ public final class BridgeChannelHandler extends ChannelInboundHandlerAdapter {
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         // ctx: [id: 0x0182c0ea, L:/127.0.0.1:1080 - R:/127.0.0.1:54536]
         // cause: java.io.IOException: Connection reset by peer
-        sLogger.warn("{} - {}", ctx.channel(), cause.getMessage());
+        sLogger.debug("{} - {}", ctx.channel(), cause.getMessage());
         if (mOutput.isActive()) {
             mOutput.writeAndFlush(Unpooled.EMPTY_BUFFER)
                     .addListener(ChannelFutureListener.CLOSE);

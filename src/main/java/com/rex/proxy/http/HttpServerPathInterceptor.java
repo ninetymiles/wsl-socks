@@ -60,7 +60,7 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
         if (matcher.find()) {
             addr = matcher.group(1);
             port = Integer.parseInt(matcher.group(2));
-            sLogger.debug("Request <{}:{}>", addr, port);
+            sLogger.info("CONNECT {}:{} from {}", addr, port, ctx.channel().remoteAddress());
         }
         if (addr == null || port < 0 || port > 65535) {
             sLogger.warn("Bad-request <{}:{}> from {}", addr, port, ctx.channel().remoteAddress());
@@ -73,7 +73,6 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
             String auth = request.headers().get(HttpHeaderNames.PROXY_AUTHORIZATION);
             if (auth != null && !auth.isEmpty()) {
                 String credential = mCredentialFactory.create(mConfig.authUser, mConfig.authPassword);
-                sLogger.debug("Proxy Authentication authorization=<{}> credential=<{}>", auth, credential);
                 if (!credential.equalsIgnoreCase(auth)) {
                     sLogger.warn("Proxy Authentication Failed <{}:{}> from {}", addr, port, ctx.channel().remoteAddress());
                     ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), new HttpResponseStatus(407, "Proxy Authentication Failed")))
@@ -110,6 +109,7 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
                     sLogger.trace("evt:{} remoteCtx:{}", evt, remoteCtx);
                     switch (evt) {
                     case REMOTE_READY:
+                        sLogger.info("Tunnel established {}", request.uri());
                         ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.OK));
                         if (ctx.pipeline().get(HttpServerCodec.class) != null) {
                             ctx.pipeline().remove(HttpServerCodec.class);
@@ -154,12 +154,13 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
                             public void operationComplete(ChannelFuture future) throws Exception {
                                 sLogger.trace("future:{}", future);
                                 if (future.isSuccess()) {
-                                    sLogger.debug("Connect success {}", future.channel());
+                                    sLogger.info("Tunnel established {}", address);
                                     future.channel()
                                             .pipeline()
                                             .addLast(handler);
                                 } else {
-                                    sLogger.warn("Connect failed {}, reason:\n", future.channel(), future.cause());
+                                    sLogger.warn("Connect failed {} - {}", address, future.cause() == null ? "null" : future.cause().getClass().getSimpleName());
+                                    sLogger.debug("Connect failed {}", address, future.cause());
                                     ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.NOT_ACCEPTABLE))
                                             .addListener(ChannelFutureListener.CLOSE);
                                 }
@@ -177,7 +178,7 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
     @Override // SimpleChannelInboundHandler
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
         //sLogger.warn("HttpServerPathInterceptor caught exception\n", cause);
-        sLogger.warn("{}", cause.toString());
+        sLogger.debug("{}", cause.toString());
         ctx.close();
     }
 

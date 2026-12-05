@@ -32,7 +32,7 @@ public class WsProxyWsToRaw extends SimpleChannelInboundHandler<BinaryWebSocketF
     @Override // SimpleChannelInboundHandler
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
         //sLogger.warn("WsToRaw caught exception\n", cause);
-        sLogger.warn("{}", cause.toString());
+        sLogger.debug("{}", cause.toString());
         if (mOutput.isActive()) {
             mOutput.writeAndFlush(Unpooled.EMPTY_BUFFER)
                     .addListener(ChannelFutureListener.CLOSE);

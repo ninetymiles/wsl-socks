@@ -26,9 +26,8 @@ public final class Socks5PasswordAuthRequestHandler extends SimpleChannelInbound
     @Override
     public void channelRead0(ChannelHandlerContext ctx, Socks5PasswordAuthRequest request) throws Exception {
         sLogger.debug("PasswordAuthRequest");
-        sLogger.trace("authUser:{} authPassword:{}", request.username(), request.password());
         if (request.username().equals(mConfig.authUser) && request.password().equals(mConfig.authPassword)) {
-            sLogger.debug("Accepted");
+            sLogger.info("SOCKS authentication accepted from {}", ctx.channel().remoteAddress());
 
             ctx.pipeline()
                     .addLast(new Socks5CommandRequestDecoder())
@@ -46,7 +45,7 @@ public final class Socks5PasswordAuthRequestHandler extends SimpleChannelInbound
 
             ctx.writeAndFlush(new DefaultSocks5PasswordAuthResponse(Socks5PasswordAuthStatus.SUCCESS));
         } else {
-            sLogger.debug("Rejected");
+            sLogger.warn("SOCKS authentication rejected from {}", ctx.channel().remoteAddress());
             ctx.writeAndFlush(new DefaultSocks5PasswordAuthResponse(Socks5PasswordAuthStatus.FAILURE))
                     .addListener(ChannelFutureListener.CLOSE);
         }
@@ -55,7 +54,7 @@ public final class Socks5PasswordAuthRequestHandler extends SimpleChannelInbound
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         //sLogger.warn("Socks5PasswordAuthRequestHandler caught exception\n", cause);
-        sLogger.warn("{}", cause.toString());
+        sLogger.debug("{}", cause.toString());
         if (ctx.channel().isActive()) {
             ctx.writeAndFlush(Unpooled.EMPTY_BUFFER)
                     .addListener(ChannelFutureListener.CLOSE);

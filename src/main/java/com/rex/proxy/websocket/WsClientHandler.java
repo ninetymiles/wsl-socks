@@ -114,7 +114,7 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
                 .setSecret(mSecret)
                 .setNonce(mNonce)
                 .build();
-        sLogger.trace("Send authorization: {}", authMsg.token);
+        sLogger.trace("Send authorization");
         ctx.writeAndFlush(authMsg);
     }
 
@@ -145,7 +145,7 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
     @Override // SimpleChannelInboundHandler
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
         //sLogger.warn("ClientHandler caught exception\n", cause);
-        sLogger.warn("{}", cause.toString());
+        sLogger.debug("{}", cause.toString());
         ctx.close();
         //mOutput.close();
     }

@@ -64,7 +64,7 @@ public class WsServerPathInterceptor extends SimpleChannelInboundHandler<FullHtt
     @Override // SimpleChannelInboundHandler
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
         //sLogger.warn("WsServerPathInterceptor caught exception\n", cause);
-        sLogger.warn("{}", cause.toString());
+        sLogger.debug("{}", cause.toString());
         ctx.close();
     }
 }

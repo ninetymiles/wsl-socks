@@ -65,8 +65,6 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                             .setAddress(msg.address)
                             .setPort(msg.port)
                             .build();
-                    sLogger.trace("credential:{} token:{}", credential, msg.token);
-
                     if (!credential.equals(msg.token)) {
                         sLogger.debug("reject proxy {} to address={} port={}", ctx.channel().remoteAddress(), msg.address, msg.port);
 
@@ -79,7 +77,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                 }
             }
 
-            sLogger.debug("proxy to address=<{}> port={}", msg.address, msg.port);
+            sLogger.info("proxy to {}:{}", msg.address, msg.port);
 
             // Support connection reuse: remove old handler if exists
             // This allows the same WebSocket connection to be reused for different requests
@@ -98,7 +96,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                         protected void initChannel(SocketChannel ch) throws Exception {
                             // XXX: ch.remoteAddress always null here
                             // connect future will get valid remote address
-                            sLogger.info("proxy {} - {}", ctx.channel().remoteAddress(), ch.remoteAddress());
+                            sLogger.trace("proxy {} - {}", ctx.channel().remoteAddress(), ch.remoteAddress());
                             //ch.pipeline().addLast(new LoggingHandler(LogLevel.DEBUG)); // Print data in tunnel
                             ch.pipeline().addLast(new WsProxyRawToWs(ctx.channel()));
                             ctx.pipeline().addLast(new WsProxyWsToRaw(ch));
@@ -163,7 +161,6 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
         if (mConfig.proxyUid != null) {
             msg.action = "hs256";
             msg.token  = Base64.getEncoder().encodeToString(nonce);
-            sLogger.trace("nonce:{}", msg.token);
         }
         ctx.writeAndFlush(msg);
 
@@ -191,8 +188,6 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                 .setNonce(nonce)
                 .build();
 
-        sLogger.trace("expectedCredential:{} receivedToken:{}", expectedCredential, msg.token);
-
         if (expectedCredential.equals(msg.token)) {
             // Authorization successful
             ctx.channel().attr(ATTR_AUTHORIZED).set(true);
@@ -215,7 +210,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
     @Override // SimpleChannelInboundHandler
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
         // sLogger.trace("ctx={}", ctx, cause);
-        sLogger.warn("connection exception={}", cause.toString());
+        sLogger.debug("connection exception={}", cause.toString());
         if (ctx.channel().isActive()) {
             ctx.channel().writeAndFlush(Unpooled.EMPTY_BUFFER)
                     .addListener(ChannelFutureListener.CLOSE);
@@ -226,7 +221,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
         @Override
         public void operationComplete(ChannelFuture future) throws Exception {
             //sLogger.trace("future={} channel={}", future, future.channel());
-            sLogger.warn("connection lost {}", future.channel().remoteAddress());
+            sLogger.debug("connection lost {}", future.channel().remoteAddress());
         }
     };
 }

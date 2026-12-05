@@ -46,7 +46,8 @@ public class PooledWsClientInitializer extends ChannelInitializer<SocketChannel>
                 }
                 mSslContext = builder.build();
             } catch (SSLException ex) {
-                sLogger.warn("Failed to init ssl\n", ex);
+                sLogger.warn("Failed to init ssl - {}", ex.getClass().getSimpleName());
+                sLogger.debug("Failed to init ssl", ex);
             }
         }
     }
@@ -79,7 +80,7 @@ public class PooledWsClientInitializer extends ChannelInitializer<SocketChannel>
 
         @Override
         protected void eventReceived(ChannelHandlerContext ctx, WebSocketClientProtocolHandler.ClientHandshakeStateEvent evt) throws Exception {
-            sLogger.info("Pooled channel handshake event: {} for channel: {}", evt, ctx.channel());
+            sLogger.trace("Pooled channel handshake event: {} for channel: {}", evt, ctx.channel());
 
             if (WebSocketClientProtocolHandler.ClientHandshakeStateEvent.HANDSHAKE_COMPLETE.equals(evt)) {
                 // Handshake complete - add control codec for message conversion

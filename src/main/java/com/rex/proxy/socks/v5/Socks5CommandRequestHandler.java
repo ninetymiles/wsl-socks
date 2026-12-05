@@ -43,7 +43,7 @@ public final class Socks5CommandRequestHandler extends SimpleChannelInboundHandl
 
     @Override
     public void channelRead0(final ChannelHandlerContext ctx, final Socks5CommandRequest request) throws Exception {
-        sLogger.debug("CommandRequest {} dstAddrType={} dstAddr={}:{}", request.type(), request.dstAddrType(), request.dstAddr(), request.dstPort());
+        sLogger.info("CommandRequest {} dstAddr={}:{}", request.type(), request.dstAddr(), request.dstPort());
 
         try {
             ctx.pipeline().remove(Socks5CommandRequestDecoder.class);
@@ -81,6 +81,7 @@ public final class Socks5CommandRequestHandler extends SimpleChannelInboundHandl
                         sLogger.trace("evt:{} remoteCtx:{}", evt, remoteCtx);
                         switch (evt) {
                         case REMOTE_READY:
+                            sLogger.info("Tunnel established {}:{}", request.dstAddr(), request.dstPort());
                             ctx.writeAndFlush(new DefaultSocks5CommandResponse(Socks5CommandStatus.SUCCESS, Socks5AddressType.IPv4));
 
                             sLogger.trace("Remove socks5 server encoder");
@@ -110,7 +111,7 @@ public final class Socks5CommandRequestHandler extends SimpleChannelInboundHandl
                             @Override
                             public void operationComplete(ChannelFuture future) throws Exception {
                                 if (future.isSuccess()) {
-                                    sLogger.debug("Connect success {}", future.channel());
+                                    sLogger.info("Tunnel established {}:{}", request.dstAddr(), request.dstPort());
                                     ctx.writeAndFlush(new DefaultSocks5CommandResponse(Socks5CommandStatus.SUCCESS, Socks5AddressType.IPv4));
 
                                     sLogger.trace("Remove socks5 server encoder");
@@ -235,7 +236,7 @@ public final class Socks5CommandRequestHandler extends SimpleChannelInboundHandl
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
         //sLogger.warn("{}\n", ctx.channel(), cause); // For debugging
-        sLogger.warn("{} - {}", ctx.channel(), cause.getMessage());
+        sLogger.debug("{} - {}", ctx.channel(), cause.getMessage());
         if (ctx.channel().isActive()) {
             ctx.writeAndFlush(Unpooled.EMPTY_BUFFER)
                     .addListener(ChannelFutureListener.CLOSE);

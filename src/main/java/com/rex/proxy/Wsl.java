@@ -119,7 +119,8 @@ public class Wsl {
             server.start();
             return server;
         } catch (Throwable tr) {
-            sLogger.error("Failed to start server\n", tr);
+            sLogger.error("Failed to start server - {}", tr.getClass().getSimpleName());
+            sLogger.debug("Failed to start server", tr);
         }
         return null;
     }
@@ -161,7 +162,8 @@ public class Wsl {
             local.start();
             return local;
         } catch (Throwable tr) {
-            sLogger.error("Failed to start local\n", tr);
+            sLogger.error("Failed to start local - {}", tr.getClass().getSimpleName());
+            sLogger.debug("Failed to start local", tr);
         }
         return null;
     }
@@ -190,14 +192,17 @@ public class Wsl {
             config.load(new FileInputStream(configFile));
             String mode = config.getProperty("mode");
             if ("server".equalsIgnoreCase(mode)) {
+                sLogger.info("Run as server");
                 wsl.server(config);
             } else if ("local".equalsIgnoreCase(mode)) {
+                sLogger.info("Run as local");
                 wsl.local(config);
             } else {
                 sLogger.warn("Not specify mode");
             }
         } catch (Exception ex) {
-            sLogger.warn("Failed to load config file {}\n", configFile, ex);
+            sLogger.warn("Failed to load config file {} - {}", configFile, ex.getClass().getSimpleName());
+            sLogger.debug("Failed to load config file {}", configFile, ex);
             printHelp();
         }
     }
