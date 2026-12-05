@@ -50,7 +50,7 @@
 ## 关键约定
 
 - `docs/` 和 `openspec/` 目录下的文档使用中文书写；代码注释（包括 Javadoc 注释）使用英文。
-- Java 代码风格：类名 `UpperCamelCase`，方法与局部变量 `lowerCamelCase`，常量 `UPPER_SNAKE_CASE`；实例成员沿用 `m` 前缀、`static final` 沿用 `s` 前缀；4 空格缩进。
+- Java 代码风格：类名 `UpperCamelCase`，方法与局部变量 `lowerCamelCase`；常量使用 `UPPER_SNAKE_CASE`，不加 `s` 前缀；实例成员沿用 `m` 前缀，`Logger` 等共享静态引用沿用 `s` 前缀；4 空格缩进。
 
 ## 常用命令
 
