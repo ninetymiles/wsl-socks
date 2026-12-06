@@ -4,6 +4,8 @@
 
 WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 SOCKS5 或 HTTP 代理接收客户端流量，经 WebSocket（可选 TLS）隧道转发到服务端（`wsl-server`），再由服务端访问目标主机。用于在仅放行 HTTP/HTTPS 的网络环境中穿越防火墙。
 
+本规范描述当前代码实际实现的行为（as-built）。已知偏差与未实现的候选改进记录在 `design.md` 的 Known gaps 中，不在本规范里声明为已保证的能力。
+
 ## Requirements
 
 ### Requirement: 双运行模式
@@ -28,7 +30,7 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 ### Requirement: 本地 SOCKS5 入站
 
-本地代理 SHALL 默认以 SOCKS5 协议接入，支持 `CONNECT`、`BIND`、`UDP ASSOCIATE` 命令，支持无认证与用户名/密码认证两种方式。空闲超过 900 秒的连接 SHALL 被关闭。
+本地代理 SHALL 默认以 SOCKS5 协议接入，支持 `CONNECT`、`BIND`、`UDP ASSOCIATE` 命令，支持无认证与用户名/密码认证两种方式。本地 SOCKS 连接连续 900 秒无读写 SHALL 被关闭。
 
 #### Scenario: 无认证 SOCKS5 连接
 
@@ -45,10 +47,16 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 - **WHEN** 客户端发起 SOCKS5 `CONNECT` 且已配置 `proxyUri`
 - **THEN** 本地端向隧道服务端请求连接目标地址，成功时回复 SOCKS5 SUCCESS 并开始双向转发，失败时回复 FAILURE 并关闭连接
 
+#### Scenario: CONNECT 直连
+
+- **WHEN** 未配置 `proxyUri`
+- **THEN** 本地端直接连接目标，成功后回复 SOCKS5 SUCCESS，失败时回复 FAILURE 并关闭连接
+
 #### Scenario: UDP ASSOCIATE
 
 - **WHEN** 客户端发起 SOCKS5 `UDP ASSOCIATE`
 - **THEN** 本地端绑定随机 UDP 端口并在响应中返回该地址；TCP 控制连接关闭时同步停止 UDP 中继
+- **AND** UDP 不经过 WebSocket 隧道，仅本地直连生效
 
 ### Requirement: 本地 HTTP 代理入站
 
@@ -77,7 +85,7 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 ### Requirement: WebSocket 隧道建链
 
-隧道 SHALL 使用子协议 `com.rex.websocket.protocol.proxy2`。服务端 SHALL 支持按 `proxyPath` 过滤升级请求，支持可选 TLS，支持指定 PEM 证书与 PKCS#8 私钥，未指定证书时自动生成自签名证书。服务端 SHALL 继续接受不支持连接复用的旧客户端，且不得要求其发送释放消息。
+客户端 SHALL 在 WebSocket 握手时使用子协议 `com.rex.websocket.protocol.proxy2`；服务端 SHALL 声明支持该子协议。服务端 SHALL 支持按 `proxyPath` 前缀过滤升级请求，支持可选 TLS，支持指定 PEM 证书与 PKCS#8 私钥，未指定证书时自动生成自签名证书。服务端 SHALL 继续接受不支持连接复用的旧客户端：每条 WebSocket 只发送一次 `connect`、逐请求携带 token、不发送 `disconnect`。
 
 #### Scenario: 路径不匹配
 
@@ -96,7 +104,7 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 #### Scenario: 旧客户端建链
 
-- **WHEN** 1.6.x 客户端使用子协议 `proxy2`、逐请求携带 token，并且每条 WebSocket 只发送一次 `connect`
+- **WHEN** 旧客户端使用子协议 `proxy2`、逐请求携带 token，并且每条 WebSocket 只发送一次 `connect`
 - **THEN** 服务端按既有流程完成授权与建链，不要求客户端发送 `disconnect` 或复用连接
 - **AND** 客户端关闭 WebSocket 时服务端关闭对应目标连接
 
@@ -112,8 +120,8 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 #### Scenario: 服务端下发 hello
 
-- **WHEN** 客户端 WebSocket 握手完成
-- **THEN** 服务端发送 `{"type":"hello"}`；启用授权时附带 `action=hs256` 与 Base64 编码的 256 位随机 nonce
+- **WHEN** 客户端 WebSocket 握手完成并且服务端控制 handler 被加入 pipeline
+- **THEN** 服务端发送 `{"type":"hello"}`；启用授权时附带 `action=hs256` 与 Base64 编码的 32 字节 nonce
 
 #### Scenario: 建链成功
 
@@ -123,7 +131,7 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 #### Scenario: 建链失败
 
 - **WHEN** 服务端连接目标地址失败
-- **THEN** 服务端回复 `{"type":"response","action":"failure"}` 并关闭连接
+- **THEN** 服务端回复 `{"type":"response","action":"failure"}` 并关闭 WebSocket 连接
 
 #### Scenario: 释放已建立的目标连接
 
@@ -144,7 +152,12 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 #### Scenario: 未知控制消息
 
 - **WHEN** 服务端收到无法识别的 `type` 或 `action`
-- **THEN** 服务端忽略该消息并保持连接可用
+- **THEN** 服务端记录警告并忽略该消息，保持连接可用
+
+#### Scenario: 无法解析的控制消息
+
+- **WHEN** 收到不是合法 JSON、或无法反序列化为控制消息的文本帧
+- **THEN** 解码异常向上传播，连接被关闭
 
 ### Requirement: 隧道授权
 
@@ -171,6 +184,11 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 - **THEN** 客户端先等待 `hello`、发送 `authorization` 并收到 `authorized`，之后才发送 `connect`
 - **AND** 复用已授权的连接时不重复执行 hello 与授权流程
 
+#### Scenario: 授权失败
+
+- **WHEN** `authorization` 的 token 不匹配
+- **THEN** 服务端回复 `{"type":"response","action":"reject"}` 并关闭连接
+
 ### Requirement: WebSocket 连接池
 
 本地端 SHALL 维护指向服务端的单一 WebSocket 隧道池，池内连接可服务任意目标，按请求繁忙程度创建与复用，并受最大容量限制。达到容量上限后，新请求 SHALL 排队等待空闲连接而不是新建连接。连接只有复位到可重新建链的协议状态后才能归还；归还后的连接再次被获取时 SHALL 直接可用。无法复位的连接 SHALL 被关闭而不是入池。
@@ -183,28 +201,28 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 #### Scenario: 按需扩容
 
 - **WHEN** 池中无空闲连接且当前连接数未达到上限
-- **THEN** 本地端新建 WebSocket 连接完成握手后用于本次请求
+- **THEN** 本地端新建 WebSocket 连接，完成握手（以及启用授权时的授权）后用于本次请求
 
 #### Scenario: 达到上限后排队
 
 - **WHEN** 池中无空闲连接且当前连接数已达到上限
-- **THEN** 本地端不新建连接，将请求放入等待队列
+- **THEN** 本地端不新建连接，将请求放入等待队列，最多保留 100 个等待请求
 - **AND** 有连接归还时，等待最久的请求获得该连接
 
 #### Scenario: 获取连接超时或失败
 
-- **WHEN** 请求在等待队列中超过获取超时时间仍未获得连接，或获取池化连接失败
+- **WHEN** 请求在等待队列中超过 10 秒仍未获得连接，或获取池化连接失败
 - **THEN** 本地端向入站连接上报失败并按协议回复失败响应
 
 #### Scenario: 连接归还
 
 - **WHEN** 本地客户端连接关闭
-- **THEN** 本地端移除该连接上属于本次隧道的业务处理器与转发状态，保留控制消息通道
+- **THEN** 本地端移除该连接上属于本次隧道的处理器与转发状态，保留控制消息通道
 - **AND** 将连接归还池中而不是关闭，使排队请求可以获取它
 
 #### Scenario: 归还前准入检查
 
-- **WHEN** 一条连接在归还时仍存在属于旧隧道的处理器、未处理数据或已不可用
+- **WHEN** 一条连接在归还时仍存在属于旧隧道的处理器，或已不可用，或找不到控制 codec 边界
 - **THEN** 本地端关闭该连接，不将其放回池中，并释放其占用的容量
 
 #### Scenario: 归还后再次复用成功
@@ -217,6 +235,13 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 - **WHEN** 池中连接连续 900 秒未被任何请求使用
 - **THEN** 连接被关闭并移出池，容量随之释放
+- **AND** 将 `poolIdleSeconds` 设为 0 时禁用空闲回收
+
+#### Scenario: 复用连接建链超时后重试
+
+- **WHEN** 复用连接在发出 `connect` 后 10 秒内未收到 `success`/`failure`
+- **THEN** 客户端关闭该连接，并用一条新建连接重试一次
+- **AND** 新建连接仍失败时向入站连接上报失败
 
 #### Scenario: 获取成功但装配失败
 
@@ -225,37 +250,61 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 ### Requirement: 数据面转发
 
-隧道内的目标流量 SHALL 以 WebSocket 二进制帧承载，单帧负载上限 65535 字节，超出部分 SHALL 拆分。隧道任一侧关闭时，对应目标连接 SHALL 被关闭；同一 WebSocket 被复用于新目标前，服务端 SHALL 关闭上一个目标连接并停止其数据写入，旧隧道的残留数据 MUST NOT 进入新隧道。
+隧道内的目标流量 SHALL 以 WebSocket 二进制帧承载，单帧负载上限 65535 字节，超出部分 SHALL 拆分。WebSocket 连接关闭时，服务端 SHALL 关闭当前目标连接并移除转发状态。同一 WebSocket 被复用于新目标前，服务端 SHALL 关闭上一个目标连接并停止其数据写入。
 
 #### Scenario: 大块数据拆分
 
 - **WHEN** 从 TCP 侧读取的数据超过 65535 字节
 - **THEN** 数据被切分为多个二进制帧依次发送，接收端按序写回对端 TCP 连接
 
-#### Scenario: 单侧关闭
-
-- **WHEN** 任一方向的连接关闭或异常
-- **THEN** 对端连接被关闭，池化连接清理本次隧道的转发状态后可继续被复用
-
 #### Scenario: WebSocket 关闭释放目标连接
 
 - **WHEN** 承载隧道的 WebSocket 连接关闭
 - **THEN** 服务端关闭该隧道当前对应的目标连接，不保留孤儿目标连接
+
+#### Scenario: 目标连接关闭
+
+- **WHEN** 服务端目标连接正常关闭
+- **THEN** 服务端移除 WebSocket 侧的转发 handler，保持 WebSocket 与授权状态
+- **AND** 当前实现不向客户端发送“目标已关闭”的控制消息（见 design.md 的 Known gaps）
 
 #### Scenario: 同一连接上再次建链
 
 - **WHEN** 一条已被复用的 WebSocket 连接收到新的 `connect` 请求
 - **THEN** 服务端先关闭并清理上一个目标连接及其转发 handler，再处理新的建链请求
 
-#### Scenario: 复用期间旧隧道不串流
+#### Scenario: 复用期间旧隧道串流
 
 - **WHEN** 客户端释放隧道 A 并在同一 WebSocket 连接上建立隧道 B
-- **THEN** 隧道 A 在隧道 B 建链成功之后产生的残留数据不会写入隧道 B
+- **THEN** 系统 SHALL 尽力避免隧道 A 的残留数据写入隧道 B
+- **AND** 当前实现存在单帧级残余窗口，不能严格保证 MUST NOT（见 design.md 的 Known gaps）
 
 #### Scenario: 目标连接空闲超时兜底
 
-- **WHEN** 未收到释放消息（旧客户端或消息丢失），且目标连接在配置的空闲时间内没有任何往来数据
+- **WHEN** 未收到释放消息（旧客户端或消息丢失），且目标连接连续 900 秒没有任何往来数据
 - **THEN** 服务端关闭该目标连接，隧道本身保持存活可复用
+
+### Requirement: 超时与失败语义
+
+系统 SHALL 按以下当前值处理超时与失败。超时值中只有标注为配置项的值可由配置文件覆盖。
+
+#### Scenario: 建链相关超时
+
+- **WHEN** 连接 proxy、获取池化连接或等待服务端建链响应
+- **THEN** TCP 连接 proxy 的超时为 15000ms，池 acquire 超时为 10000ms，`connect` 响应超时为 10000ms
+- **AND** 目标 TCP 连接超时为 15000ms
+
+#### Scenario: 空闲相关超时
+
+- **WHEN** 连接进入空闲状态
+- **THEN** 池中连接空闲 900 秒后关闭（`poolIdleSeconds`），服务端 WebSocket 全空闲 3600 秒后关闭（`serverIdleSeconds`，0 禁用），目标连接空闲 900 秒后关闭，本地 SOCKS 连接空闲 900 秒后关闭
+- **AND** 本地 HTTP 入站当前没有空闲关闭
+
+#### Scenario: 入站失败映射
+
+- **WHEN** 隧道建链失败
+- **THEN** SOCKS5 入站回复 FAILURE 并关闭连接
+- **AND** HTTP 入站回复 `406 Not Acceptable` 并关闭连接
 
 ### Requirement: 构建与分发
 
