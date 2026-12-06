@@ -35,3 +35,4 @@
 - 代码：`PooledWsClientInitializer`、`WsServerPathInterceptor`、`ControlAuthBuilder`、`WsProxyControlHandler`、`WslServer`、`HttpServerPathInterceptor`。
 - 测试：wss 未配置 verify、无效证书、缺少子协议、非 loopback 无 auth、UTF-8 主机名、恒定时间比较、日志脱敏。
 - 兼容性：强制子协议可能拒绝现有未提供 `proxy2` 的客户端；这是有意的安全收紧，需要在发布说明中标注。
+- 顺序：客户端“先授权后 connect”的时序场景保留在本变更的“隧道授权”要求中；ready/`acquire` 就绪语义由 `move-ws-auth-into-acquire-ready` 的“连接就绪语义”要求承载，两者不重复。建议 `move-ws-auth-into-acquire-ready` 先落，本变更只新增服务端兜底（D6）。

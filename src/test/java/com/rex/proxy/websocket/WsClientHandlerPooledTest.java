@@ -1,27 +1,30 @@
 package com.rex.proxy.websocket;
 
 import com.google.gson.Gson;
+import com.rex.proxy.WslLocal;
 import com.rex.proxy.websocket.control.ControlMessage;
 import com.rex.proxy.websocket.control.WsProxyControlCodec;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
-import java.util.Base64;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.junit.Assert.*;
 
 /**
- * Test WsClientHandler connect flow for new, reused and unauthenticated connections
+ * Test WsClientHandler connect flow on a ready pooled WebSocket connection
  */
 public class WsClientHandlerPooledTest {
 
-    private static final String SECRET = "test-secret";
-
     private EmbeddedChannel wsChannel;
     private EmbeddedChannel localChannel;
+    private EventCapture capture;
     private Gson gson;
 
     @Before
@@ -40,6 +43,14 @@ public class WsClientHandlerPooledTest {
         }
     }
 
+    private void newChannel() {
+        capture = new EventCapture();
+        wsChannel = new EmbeddedChannel(
+                new WsProxyControlCodec(),
+                new WsClientHandler(localChannel, "www.example.com", 443, null),
+                capture);
+    }
+
     private ControlMessage readOutbound() {
         TextWebSocketFrame frame = wsChannel.readOutbound();
         if (frame == null) {
@@ -56,74 +67,21 @@ public class WsClientHandlerPooledTest {
     }
 
     @Test
-    public void testNewConnectionWithAuthAuthorizesThenConnects() {
-        wsChannel = new EmbeddedChannel(
-                new WsProxyControlCodec(),
-                new WsClientHandler(localChannel, "www.example.com", 443, SECRET, false, null));
-
-        assertNull("New authenticated connection must wait for hello", readOutbound());
-
-        ControlMessage hello = new ControlMessage();
-        hello.type = "hello";
-        hello.action = "hs256";
-        hello.token = Base64.getEncoder().encodeToString(new byte[32]);
-        writeInbound(hello);
-
-        ControlMessage authorization = readOutbound();
-        assertNotNull("Should send authorization first", authorization);
-        assertEquals("authorization", authorization.type);
-        assertNotNull("Authorization should carry token", authorization.token);
-        assertNull("Should not send connect before authorization", readOutbound());
-
-        ControlMessage authorized = new ControlMessage();
-        authorized.type = "authorized";
-        writeInbound(authorized);
+    public void testConnectSentImmediately() {
+        newChannel();
 
         ControlMessage connect = readOutbound();
-        assertNotNull("Should send connect after authorization", connect);
+        assertNotNull("Ready connection should send connect immediately", connect);
         assertEquals("request", connect.type);
         assertEquals("connect", connect.action);
         assertEquals("www.example.com", connect.address);
         assertEquals(Integer.valueOf(443), connect.port);
-        assertNull("Authorized connection must not carry per-request token", connect.token);
-    }
-
-    @Test
-    public void testReusedConnectionConnectsDirectly() {
-        wsChannel = new EmbeddedChannel(
-                new WsProxyControlCodec(),
-                new WsClientHandler(localChannel, "www.example.com", 443, SECRET, true, null));
-
-        ControlMessage connect = readOutbound();
-        assertNotNull("Reused connection should send connect immediately", connect);
-        assertEquals("request", connect.type);
-        assertEquals("connect", connect.action);
-        assertNull("Reused connection should not carry token", connect.token);
-    }
-
-    @Test
-    public void testNewConnectionWithoutAuthConnectsDirectly() {
-        wsChannel = new EmbeddedChannel(
-                new WsProxyControlCodec(),
-                new WsClientHandler(localChannel, "www.example.com", 443, null, false, null));
-
-        ControlMessage connect = readOutbound();
-        assertNotNull("No auth connection should send connect immediately", connect);
-        assertEquals("connect", connect.action);
-        assertNull(connect.token);
-
-        // hello arriving later must not trigger a second connect
-        ControlMessage hello = new ControlMessage();
-        hello.type = "hello";
-        writeInbound(hello);
-        assertNull("hello must not produce another connect", readOutbound());
+        assertNull("Connection level authorization must not carry a per-request token", connect.token);
     }
 
     @Test
     public void testSuccessEstablishesTunnel() {
-        wsChannel = new EmbeddedChannel(
-                new WsProxyControlCodec(),
-                new WsClientHandler(localChannel, "www.example.com", 443, null, false, null));
+        newChannel();
         assertNotNull(readOutbound());
 
         ControlMessage success = new ControlMessage();
@@ -135,5 +93,30 @@ public class WsClientHandlerPooledTest {
         assertNotNull("Should install WebSocket to raw handler",
                 wsChannel.pipeline().get(WsProxyWsToRaw.class));
         assertEquals(Boolean.TRUE, wsChannel.attr(WsClientHandler.ATTR_ESTABLISHED).get());
+    }
+
+    @Test
+    public void testFailureReportsRemoteFailed() {
+        newChannel();
+        assertNotNull(readOutbound());
+
+        ControlMessage failure = new ControlMessage();
+        failure.type = "response";
+        failure.action = "reject";
+        writeInbound(failure);
+
+        assertTrue("Failure must report REMOTE_FAILED", capture.events.contains(WslLocal.RemoteStateEvent.REMOTE_FAILED));
+        assertFalse("Failed connection must be closed", wsChannel.isActive());
+    }
+
+    private static class EventCapture extends ChannelInboundHandlerAdapter {
+
+        private final List<Object> events = new ArrayList<>();
+
+        @Override
+        public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+            events.add(evt);
+            super.userEventTriggered(ctx, evt);
+        }
     }
 }

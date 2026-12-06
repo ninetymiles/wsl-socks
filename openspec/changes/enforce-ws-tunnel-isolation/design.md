@@ -6,8 +6,8 @@
 
 关键现状：
 
-- 客户端 [onLocalClosed](src/main/java/com/rex/proxy/websocket/PooledWebSocketConnector.java#L139-L165) 直接发送 `disconnect` 并归还连接。
-- 服务端 [closeTarget](src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L217-L236) 把旧目标 handler 的移除调度到目标事件循环，但 [handleConnect](src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L158-L176) 不等它完成。
+- 客户端 [onLocalClosed](/src/main/java/com/rex/proxy/websocket/PooledWebSocketConnector.java#L139-L165) 直接发送 `disconnect` 并归还连接。
+- 服务端 [closeTarget](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L217-L236) 把旧目标 handler 的移除调度到目标事件循环，但 [handleConnect](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L158-L176) 不等它完成。
 
 ## Goals / Non-Goals
 

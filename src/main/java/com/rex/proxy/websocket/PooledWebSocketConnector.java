@@ -27,18 +27,16 @@ public class PooledWebSocketConnector {
      * @param dstAddr Destination address
      * @param dstPort Destination port
      * @param localCtx Local socket context (SOCKS or HTTP)
-     * @param config WslLocal configuration
      * @param stateHandlerFactory Creates a state handler per attempt, a retry needs a fresh instance
      */
     public static void connect(
             String dstAddr,
             int dstPort,
             ChannelHandlerContext localCtx,
-            WslLocal.Configuration config,
             Supplier<SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>> stateHandlerFactory) {
 
         sLogger.debug("Connect to {}:{} using pooled WebSocket", dstAddr, dstPort);
-        new Tunnel(dstAddr, dstPort, localCtx, config, stateHandlerFactory).start();
+        new Tunnel(dstAddr, dstPort, localCtx, stateHandlerFactory).start();
     }
 
     /**
@@ -50,7 +48,6 @@ public class PooledWebSocketConnector {
         private final String mDstAddr;
         private final int mDstPort;
         private final ChannelHandlerContext mLocalCtx;
-        private final WslLocal.Configuration mConfig;
         private final Supplier<SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>> mStateHandlerFactory;
 
         private Channel mWsChannel;
@@ -59,12 +56,11 @@ public class PooledWebSocketConnector {
         private boolean mLocalClosed;
         private boolean mFinished;
 
-        Tunnel(String dstAddr, int dstPort, ChannelHandlerContext localCtx, WslLocal.Configuration config,
+        Tunnel(String dstAddr, int dstPort, ChannelHandlerContext localCtx,
                Supplier<SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>> stateHandlerFactory) {
             mDstAddr = dstAddr;
             mDstPort = dstPort;
             mLocalCtx = localCtx;
-            mConfig = config;
             mStateHandlerFactory = stateHandlerFactory;
         }
 
@@ -109,7 +105,7 @@ public class PooledWebSocketConnector {
                 mStateHandler = mStateHandlerFactory.get();
                 wsChannel.pipeline().addLast("stateHandler", mStateHandler);
                 WsClientHandler clientHandler = new WsClientHandler(
-                        mLocalCtx.channel(), mDstAddr, mDstPort, mConfig.proxyUid, reused,
+                        mLocalCtx.channel(), mDstAddr, mDstPort,
                         () -> onConnectTimeout(attempt, reused));
                 wsChannel.pipeline().addLast("wsClientHandler", clientHandler);
 

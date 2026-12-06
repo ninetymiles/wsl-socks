@@ -3,7 +3,6 @@ package com.rex.proxy.websocket;
 import com.rex.proxy.WslLocal;
 import com.rex.proxy.websocket.control.WsProxyControlCodec;
 import io.netty.channel.Channel;
-import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.SimpleUserEventChannelHandler;
@@ -88,10 +87,7 @@ public class PooledWsClientInitializer extends ChannelInitializer<SocketChannel>
     /**
      * Handler to process WebSocket handshake completion for pooled connections
      */
-    @ChannelHandler.Sharable
-    private static class HandshakeCompleteHandler extends SimpleUserEventChannelHandler<WebSocketClientProtocolHandler.ClientHandshakeStateEvent> {
-
-        private static final Logger sLogger = LoggerFactory.getLogger(HandshakeCompleteHandler.class);
+    private class HandshakeCompleteHandler extends SimpleUserEventChannelHandler<WebSocketClientProtocolHandler.ClientHandshakeStateEvent> {
 
         @Override
         protected void eventReceived(ChannelHandlerContext ctx, WebSocketClientProtocolHandler.ClientHandshakeStateEvent evt) throws Exception {
@@ -103,8 +99,10 @@ public class PooledWsClientInitializer extends ChannelInitializer<SocketChannel>
                 if (ctx.pipeline().get(WsProxyControlCodec.class) == null) {
                     ctx.pipeline().addLast(new WsProxyControlCodec());
                 }
-                if (ready != null) {
-                    ready.trySuccess(ctx.channel());
+                // Authorization decides when the connection becomes ready, the codec must be in place
+                // before it so a hello sent right after the handshake cannot be lost
+                if (ready != null && ctx.pipeline().get(WsChannelAuthenticator.class) == null) {
+                    ctx.pipeline().addLast(new WsChannelAuthenticator(ready, mConfig.proxyUid));
                 }
                 sLogger.info("Pooled WebSocket handshake completed, codec added: {}", ctx.channel());
                 ctx.pipeline().remove(this);

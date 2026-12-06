@@ -72,14 +72,14 @@ WslLocal 入站
 |---|---|---|
 | 入口 | `Wsl` | 读取配置，按 `mode` 分派到 `WslLocal` / `WslServer` |
 | 本地入站 | `Socks5*Handler`、`HttpServerPathInterceptor` | 解析 CONNECT，选择直连或隧道，映射成功/失败响应 |
-| 客户端编排 | [PooledWebSocketConnector](src/main/java/com/rex/proxy/websocket/PooledWebSocketConnector.java) | 单次请求的 acquire、装配、释放、超时重试 |
-| 客户端池 | [WebSocketChannelPoolManager](src/main/java/com/rex/proxy/websocket/WebSocketChannelPoolManager.java) | 全局 `FixedChannelPool`、容量、排队、空闲租约 |
-| 客户端协议栈 | [PooledWsClientInitializer](src/main/java/com/rex/proxy/websocket/PooledWsClientInitializer.java) | TLS、HTTP codec、WS 握手、控制 codec |
-| 客户端控制 | [WsClientHandler](src/main/java/com/rex/proxy/websocket/WsClientHandler.java) | hello/授权/connect/success/failure 状态处理 |
-| 服务端接入 | [WsServerInitializer](src/main/java/com/rex/proxy/websocket/WsServerInitializer.java)、[WsServerPathInterceptor](src/main/java/com/rex/proxy/websocket/WsServerPathInterceptor.java) | TLS、路径过滤、WS 升级 |
-| 服务端控制 | [WsProxyControlHandler](src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java) | 授权、目标建链、目标生命周期、generation |
-| 编解码 | [WsProxyControlCodec](src/main/java/com/rex/proxy/websocket/control/WsProxyControlCodec.java) | TextWebSocketFrame ↔ ControlMessage |
-| 数据面 | [WsProxyRawToWs](src/main/java/com/rex/proxy/websocket/WsProxyRawToWs.java)、[WsProxyWsToRaw](src/main/java/com/rex/proxy/websocket/WsProxyWsToRaw.java) | TCP ↔ BinaryWebSocketFrame |
+| 客户端编排 | [PooledWebSocketConnector](/src/main/java/com/rex/proxy/websocket/PooledWebSocketConnector.java) | 单次请求的 acquire、装配、释放、超时重试 |
+| 客户端池 | [WebSocketChannelPoolManager](/src/main/java/com/rex/proxy/websocket/WebSocketChannelPoolManager.java) | 全局 `FixedChannelPool`、容量、排队、空闲租约 |
+| 客户端协议栈 | [PooledWsClientInitializer](/src/main/java/com/rex/proxy/websocket/PooledWsClientInitializer.java) | TLS、HTTP codec、WS 握手、控制 codec |
+| 客户端控制 | [WsClientHandler](/src/main/java/com/rex/proxy/websocket/WsClientHandler.java) | hello/授权/connect/success/failure 状态处理 |
+| 服务端接入 | [WsServerInitializer](/src/main/java/com/rex/proxy/websocket/WsServerInitializer.java)、[WsServerPathInterceptor](/src/main/java/com/rex/proxy/websocket/WsServerPathInterceptor.java) | TLS、路径过滤、WS 升级 |
+| 服务端控制 | [WsProxyControlHandler](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java) | 授权、目标建链、目标生命周期、generation |
+| 编解码 | [WsProxyControlCodec](/src/main/java/com/rex/proxy/websocket/control/WsProxyControlCodec.java) | TextWebSocketFrame ↔ ControlMessage |
+| 数据面 | [WsProxyRawToWs](/src/main/java/com/rex/proxy/websocket/WsProxyRawToWs.java)、[WsProxyWsToRaw](/src/main/java/com/rex/proxy/websocket/WsProxyWsToRaw.java) | TCP ↔ BinaryWebSocketFrame |
 
 ## Control Protocol
 
@@ -140,25 +140,22 @@ WslLocal 入站
 
 ### 池
 
-- 进程内单例 [WebSocketChannelPoolManager](src/main/java/com/rex/proxy/websocket/WebSocketChannelPoolManager.java)，使用 Netty `FixedChannelPool`。
+- 进程内单例 [WebSocketChannelPoolManager](/src/main/java/com/rex/proxy/websocket/WebSocketChannelPoolManager.java)，使用 Netty `FixedChannelPool`。
 - 所有连接指向 `proxyUri` 的服务端地址；目标地址只出现在 `connect` 消息里。
 - 容量：`poolMaxConnections`，默认 256。
 - 等待队列：最多 100 个（`POOL_MAX_PENDING_ACQUIRES`）。
 - 获取超时：10 秒（`POOL_ACQUIRE_TIMEOUT_MILLIS`），超时失败。
 - 空闲回收：归还时启动 `poolIdleSeconds`（默认 900，0 禁用）计时；再次 acquire 时取消。到期关闭通道，池感知关闭并释放容量。
-- 健康检查：通道 active 且握手 promise 成功。
-- 协议栈只创建一次：TLS、HTTP codec、`WebSocketClientProtocolHandler`、`WsProxyControlCodec`；隧道级 handler 每次 acquire 添加、release 移除。
+- 健康检查：通道 active 且 ready promise 成功（握手完成，启用授权时授权完成）。
+- 协议栈只创建一次：TLS、HTTP codec、`WebSocketClientProtocolHandler`、`WsProxyControlCodec`；隧道级 handler 每次 acquire 添加、release 移除。每连接的 `WsChannelAuthenticator` 在 ready 成功后自行移除。
 
 ### 单次隧道
 
-[PooledWebSocketConnector.Tunnel](src/main/java/com/rex/proxy/websocket/PooledWebSocketConnector.java) 负责：
+[PooledWebSocketConnector.Tunnel](/src/main/java/com/rex/proxy/websocket/PooledWebSocketConnector.java) 负责：
 
-1. `acquire()` 等待池返回已完成 WS 握手的通道。
-2. 在通道事件循环上装配 `stateHandler` 与 `WsClientHandler`。
-3. `WsClientHandler` 根据连接是否复用决定流程：
-   - 复用：直接发送 `connect`，跳过 hello/授权。
-   - 新建且未启用 auth：直接发送 `connect`。
-   - 新建且启用 auth：等待 `hello` → 发送 `authorization` → 等待 `authorized` → 发送 `connect`。
+1. `acquire()` 等待池返回已 ready 的通道：WS 握手完成，且在服务端要求授权时授权完成。
+2. ready 之前由 `WsChannelAuthenticator` 完成授权：等待 `hello`；带 nonce 时发送 `authorization` 并等待 `authorized`；无 nonce 表示服务端未要求授权，直接 ready；`reject`、非法响应或超时使 ready 失败并关闭连接。未配置 `proxyUid` 时握手完成即 ready，不发送 `authorization`。
+3. 在通道事件循环上装配 `stateHandler` 与 `WsClientHandler`；`WsClientHandler` 已不关心授权，装配后直接发送 `connect`。
 4. 收到 `success` 后挂载 `WsProxyWsToRaw`（WS → 本地）与 `WsProxyRawToWs`（本地 → WS），fire `REMOTE_READY`。
 5. 本地关闭时：
    - 已建链成功：发送 `disconnect`，写成功后调用池 `release`。
@@ -168,11 +165,11 @@ WslLocal 入站
 
 ### 复用判定
 
-`channelAcquired` 用 `ATTR_USED` 记录“曾经被 acquire 过”，并把它写入 `ATTR_REUSED`。首次 acquire 视为新建，后续视为复用。复用路径假设服务端仍保存授权状态；当前该假设由“连接未被关闭”保证。
+`channelAcquired` 用 `ATTR_USED` 记录“曾经被 acquire 过”，并把它写入 `ATTR_REUSED`。首次 acquire 视为新建，后续视为复用。`WsChannelAuthenticator` 在 ready 成功后已移除，复用路径不再等待 `hello` 或重新授权；服务端的授权状态由“连接未被关闭”保证。
 
 ## Server: Per-WebSocket Control and Target Lifecycle
 
-每条 WebSocket 一个 [WsProxyControlHandler](src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java) 实例，状态保存在 Channel attribute：
+每条 WebSocket 一个 [WsProxyControlHandler](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java) 实例，状态保存在 Channel attribute：
 
 | Attribute | 含义 |
 |---|---|
@@ -262,26 +259,26 @@ WslLocal 入站
 
 | ID | 级别 | 问题 | 证据 | 影响 |
 |---|---|---|---|---|
-| G1 | P0 | 目标正常关闭不通知客户端 | [onTargetClosed](src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L242-L257) | 依赖 EOF 的协议在客户端挂起；HTTP 入站无 idle 时可能永久等待 |
-| G2 | P0 | 新建连接等待 `hello`/`authorized` 无超时 | [WsClientHandler.handlerAdded](src/main/java/com/rex/proxy/websocket/WsClientHandler.java#L62-L73)、[scheduleTimeout](src/main/java/com/rex/proxy/websocket/WsClientHandler.java#L155-L172) | 服务端未启用 auth、旧服务端或 hello 丢失时永久挂起 |
-| G3 | P0 | 迟到的 connect failure 不校验 generation | [failure 分支](src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L141-L155) | 同一 WS 上旧请求失败会关闭仍有活跃目标的新隧道 |
-| G4 | P0 | `wss` 未配置 `proxyCertVerify` 时 `Boolean` 拆箱 NPE | [PooledWsClientInitializer](src/main/java/com/rex/proxy/websocket/PooledWsClientInitializer.java#L48-L59) | 使用可信证书但不写该配置的用户无法建链 |
-| G5 | P1 | 目标空闲 900 秒硬编码，且静默关闭合法长连接 | [TARGET_IDLE_SECONDS](src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L42) | SSH/IMAP 等空闲长连接被关闭且客户端无通知 |
-| G6 | P1 | 数据面无 tunnel id/无 drain，复用串流只能尽力避免 | [RawToWs](src/main/java/com/rex/proxy/websocket/WsProxyRawToWs.java#L28-L38)、[design 历史结论](openspec/changes/archive/2026-12-05-fix-ws-pool-handler-lifecycle/design.md#L131) | 旧隧道最后若干帧可能写入新隧道 |
-| G7 | P1 | 不实现“未读入站数据”检查：Netty 没有可靠的未读字节 API | [release0](src/main/java/com/rex/proxy/websocket/WebSocketChannelPoolManager.java#L203-L240) | 不单独开变更；spec 不承诺该检查，隔离由 G6 屏障 + handler 边界 + active 保证 |
-| G8 | P1 | 池为全局单例，`mPool`/`mConfig` 非 volatile | [acquire](src/main/java/com/rex/proxy/websocket/WebSocketChannelPoolManager.java#L148-L191) | 多实例/跨线程 init 与 acquire 存在可见性与互相 shutdown 风险 |
-| G9 | P1 | Tunnel 的 `mFinished`/`mLocalClosed`/`mWsChannel` 跨事件循环无同步 | [Tunnel](src/main/java/com/rex/proxy/websocket/PooledWebSocketConnector.java#L56-L60) | 本地关闭与超时并发时可能重复动作 |
-| G10 | P1 | `hello` 可能早于 `WsClientHandler` 挂载到达；D9 的“握手+授权 ready”未实现 | [ready resolve](src/main/java/com/rex/proxy/websocket/PooledWsClientInitializer.java#L100-L108) | 计划由 `move-ws-auth-into-acquire-ready` 解决 |
-| G11 | P1 | 服务端不强制 `proxy2` 子协议 | [WsServerPathInterceptor](src/main/java/com/rex/proxy/websocket/WsServerPathInterceptor.java#L40) | 任意 WS 客户端可升级，协议契约不被强制 |
-| G12 | P1 | 默认 `0.0.0.0` 且 auth 可选 | [WslServer.Configuration](src/main/java/com/rex/proxy/WslServer.java#L39-L48) | 默认暴露开放代理 |
-| G13 | P1 | 无背压 | [RawToWs](src/main/java/com/rex/proxy/websocket/WsProxyRawToWs.java#L35)、[WsToRaw](src/main/java/com/rex/proxy/websocket/WsProxyWsToRaw.java#L29) | 计划由 `add-ws-flow-control` 用标准 `autoRead` 背压解决；WS 控制消息可能延迟 |
-| G14 | P1 | 目标失败关闭整条可复用 WS | [failure 分支](src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L152) | 计划由 `keep-ws-on-connect-failure` 解决 |
-| G15 | P1 | `start/stop` 不关闭现有连接与 EventLoopGroup | [WslLocal.stop](src/main/java/com/rex/proxy/WslLocal.java#L159-L171)、[WslServer.stop](src/main/java/com/rex/proxy/WslServer.java#L180-L198) | 内嵌/测试场景线程与连接泄漏 |
-| G16 | P2 | `echo` 在生产 handler 中且不鉴权 | [L68-L70](src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L68-L70) | 测试协议进入生产面 |
-| G17 | P2 | HMAC 使用平台默认字符集；token 比较非恒定时间；nonce 用 `java.util.Random` | [ControlAuthBuilder](src/main/java/com/rex/proxy/websocket/control/ControlAuthBuilder.java#L64-L70)、[nonce](src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L187-L188) | 跨平台 token 不一致；安全强度弱 |
-| G18 | P2 | 敏感信息可能进日志 | [toString](src/main/java/com/rex/proxy/WslServer.java#L68-L83)、[constructor trace](src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L48) | `proxyUid`/`sslKeyPassword` 在 TRACE 泄漏 |
+| G1 | P0 | 目标正常关闭不通知客户端 | [onTargetClosed](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L242-L257) | 依赖 EOF 的协议在客户端挂起；HTTP 入站无 idle 时可能永久等待 |
+| G2 | P0 | 等待 `hello`/`authorized` 的计时为默认 10 秒常量，尚不可配置 | [WsChannelAuthenticator.scheduleTimeout](/src/main/java/com/rex/proxy/websocket/WsChannelAuthenticator.java#L147-L161) | 超时已能快速失败；`handshakeTimeoutSeconds` 配置由 `fix-ws-liveness` 引入 |
+| G3 | P0 | 迟到的 connect failure 不校验 generation | [failure 分支](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L141-L155) | 同一 WS 上旧请求失败会关闭仍有活跃目标的新隧道 |
+| G4 | P0 | `wss` 未配置 `proxyCertVerify` 时 `Boolean` 拆箱 NPE | [PooledWsClientInitializer](/src/main/java/com/rex/proxy/websocket/PooledWsClientInitializer.java#L48-L59) | 使用可信证书但不写该配置的用户无法建链 |
+| G5 | P1 | 目标空闲 900 秒硬编码，且静默关闭合法长连接 | [TARGET_IDLE_SECONDS](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L42) | SSH/IMAP 等空闲长连接被关闭且客户端无通知 |
+| G6 | P1 | 数据面无 tunnel id/无 drain，复用串流只能尽力避免 | [RawToWs](/src/main/java/com/rex/proxy/websocket/WsProxyRawToWs.java#L28-L38)、[design 历史结论](/openspec/changes/archive/2026-12-05-fix-ws-pool-handler-lifecycle/design.md#L131) | 旧隧道最后若干帧可能写入新隧道 |
+| G7 | P1 | 不实现“未读入站数据”检查：Netty 没有可靠的未读字节 API | [release0](/src/main/java/com/rex/proxy/websocket/WebSocketChannelPoolManager.java#L203-L240) | 不单独开变更；spec 不承诺该检查，隔离由 G6 屏障 + handler 边界 + active 保证 |
+| G8 | P1 | 池为全局单例，`mPool`/`mConfig` 非 volatile | [acquire](/src/main/java/com/rex/proxy/websocket/WebSocketChannelPoolManager.java#L148-L191) | 多实例/跨线程 init 与 acquire 存在可见性与互相 shutdown 风险 |
+| G9 | P1 | Tunnel 的 `mFinished`/`mLocalClosed`/`mWsChannel` 跨事件循环无同步 | [Tunnel](/src/main/java/com/rex/proxy/websocket/PooledWebSocketConnector.java#L56-L60) | 本地关闭与超时并发时可能重复动作 |
+| G10 | P1 | 已解决：`hello` 在 ready 之前由 `WsChannelAuthenticator` 消费，握手与授权合并为一个 ready 阶段 | [WsChannelAuthenticator](/src/main/java/com/rex/proxy/websocket/WsChannelAuthenticator.java) | 由 `move-ws-auth-into-acquire-ready` 落地 |
+| G11 | P1 | 服务端不强制 `proxy2` 子协议 | [WsServerPathInterceptor](/src/main/java/com/rex/proxy/websocket/WsServerPathInterceptor.java#L40) | 任意 WS 客户端可升级，协议契约不被强制 |
+| G12 | P1 | 默认 `0.0.0.0` 且 auth 可选 | [WslServer.Configuration](/src/main/java/com/rex/proxy/WslServer.java#L39-L48) | 默认暴露开放代理 |
+| G13 | P1 | 无背压 | [RawToWs](/src/main/java/com/rex/proxy/websocket/WsProxyRawToWs.java#L35)、[WsToRaw](/src/main/java/com/rex/proxy/websocket/WsProxyWsToRaw.java#L29) | 计划由 `add-ws-flow-control` 用标准 `autoRead` 背压解决；WS 控制消息可能延迟 |
+| G14 | P1 | 目标失败关闭整条可复用 WS | [failure 分支](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L152) | 计划由 `keep-ws-on-connect-failure` 解决 |
+| G15 | P1 | `start/stop` 不关闭现有连接与 EventLoopGroup | [WslLocal.stop](/src/main/java/com/rex/proxy/WslLocal.java#L159-L171)、[WslServer.stop](/src/main/java/com/rex/proxy/WslServer.java#L180-L198) | 内嵌/测试场景线程与连接泄漏 |
+| G16 | P2 | `echo` 在生产 handler 中且不鉴权 | [L68-L70](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L68-L70) | 测试协议进入生产面 |
+| G17 | P2 | HMAC 使用平台默认字符集；token 比较非恒定时间；nonce 用 `java.util.Random` | [ControlAuthBuilder](/src/main/java/com/rex/proxy/websocket/control/ControlAuthBuilder.java#L64-L70)、[nonce](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L187-L188) | 跨平台 token 不一致；安全强度弱 |
+| G18 | P2 | 敏感信息可能进日志 | [toString](/src/main/java/com/rex/proxy/WslServer.java#L68-L83)、[constructor trace](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L48) | `proxyUid`/`sslKeyPassword` 在 TRACE 泄漏 |
 | G19 | P2 | 重复常量、魔法数与死代码 | `WS_SUBPROTOCOL` 两处、65535/65536 三处、`WslConfig`/`Wsl.Configuration`/`WslLocal.mHttpChannelFuture` | 维护成本与误配 |
-| G20 | P2 | 本地 HTTP 认证失败后仍继续建目标 | [HttpServerPathInterceptor](src/main/java/com/rex/proxy/http/HttpServerPathInterceptor.java#L73-L88) | 已返回 407 仍消耗目标连接 |
+| G20 | P2 | 本地 HTTP 认证失败后仍继续建目标 | [HttpServerPathInterceptor](/src/main/java/com/rex/proxy/http/HttpServerPathInterceptor.java#L73-L88) | 已返回 407 仍消耗目标连接 |
 
 ## Test Coverage
 

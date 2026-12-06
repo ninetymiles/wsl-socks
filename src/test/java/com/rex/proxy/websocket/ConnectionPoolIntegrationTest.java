@@ -158,7 +158,7 @@ public class ConnectionPoolIntegrationTest {
                             }
                         }
                     };
-            PooledWebSocketConnector.connect("127.0.0.1", 1, localChannel.pipeline().firstContext(), config, factory);
+            PooledWebSocketConnector.connect("127.0.0.1", 1, localChannel.pipeline().firstContext(), factory);
 
             assertTrue("The retried tunnel should establish", ready.await(20, TimeUnit.SECONDS));
             assertTrue("A timed out reused connection should be retried once", opens.await(15, TimeUnit.SECONDS));

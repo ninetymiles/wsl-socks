@@ -135,7 +135,7 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
 
             if (mConfig.proxyUri != null) {
                 // Use connection pool for WebSocket connections
-                PooledWebSocketConnector.connect(addr, port, ctx, mConfig, handlerFactory);
+                PooledWebSocketConnector.connect(addr, port, ctx, handlerFactory);
             } else {
                 // Direct connection without proxy
                 EventLoop eventLoop = (mGroup != null) ? mGroup.next() : ctx.channel().eventLoop();

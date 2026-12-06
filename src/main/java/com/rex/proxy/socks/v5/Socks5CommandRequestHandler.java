@@ -102,7 +102,7 @@ public final class Socks5CommandRequestHandler extends SimpleChannelInboundHandl
                 };
 
                 // Use connection pool for WebSocket connections
-                PooledWebSocketConnector.connect(request.dstAddr(), request.dstPort(), ctx, mConfig, handlerFactory);
+                PooledWebSocketConnector.connect(request.dstAddr(), request.dstPort(), ctx, handlerFactory);
             } else {
                 sLogger.debug("Proxy direct to {}:{}", request.dstAddr(), request.dstPort());
                 bootstrap.handler(new BridgeChannelInitializer(mConfig, ctx))

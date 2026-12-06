@@ -4,7 +4,7 @@
 
 ### Requirement: 连接就绪语义
 
-池化连接只有在 WebSocket 握手完成，并且（启用授权时）授权流程完成后，才 SHALL 被视为 ready。ready 之前 `acquire` SHALL NOT 返回该连接。授权失败或超时 SHALL 使 `acquire` 失败并关闭该连接。
+池化连接只有在 WebSocket 握手完成，并且在服务端要求授权时完成授权流程后，才 SHALL 被视为 ready。客户端未配置 `proxyUid`，或服务端下发的 `hello` 不要求授权时，握手完成即 ready。ready 之前 `acquire` SHALL NOT 返回该连接。授权失败或超时 SHALL 使 `acquire` 失败并关闭该连接。已 ready 的连接在复用时 SHALL NOT 重复执行 hello 或授权流程。
 
 #### Scenario: 启用授权的新建连接
 

@@ -119,7 +119,7 @@
 - 配置项 `serverIdleSeconds`，默认 `3600`（1.7 的新行为）：孤儿 WS 最多 1 小时后回收；1.6 客户端空闲超过 1 小时的长连接会被断开。
 - 设为 `0` 即关闭，可完全恢复 1.6 的“不主动断开空闲隧道”行为，供切换到 1.6 客户端出现问题时回退。
 - 启用时必须**大于**客户端池租约 `poolIdleSeconds`（900），否则服务端会把客户端还以为可用的通道关掉，复用瞬间出现写失败/等响应超时；3600 满足该约束。
-- 兜底链：客户端池租约 900 秒回收健康客户端的空闲连接；目标空闲 900 秒回收孤立目标；无 FIN 的孤儿 WS 由本项 1 小时后回收，`SO_KEEPALIVE`（[WslServer](../../../src/main/java/com/rex/proxy/WslServer.java)）作为最后一道。
+- 兜底链：客户端池租约 900 秒回收健康客户端的空闲连接；目标空闲 900 秒回收孤立目标；无 FIN 的孤儿 WS 由本项 1 小时后回收，`SO_KEEPALIVE`（[WslServer](/src/main/java/com/rex/proxy/WslServer.java)）作为最后一道。
 - 需要修正的关联行为：客户端补 `CONNECT_RESPONSE_TIMEOUT_MILLIS`（见 D4），避免复用一条半死连接时无限等待。
 
 ## Risks / Trade-offs

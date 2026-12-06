@@ -25,6 +25,7 @@ import static org.junit.Assert.*;
  */
 public class WebSocketChannelPoolManagerTest {
 
+    private static final String SECRET = "test-secret";
     private static final long WAIT_SECONDS = 10;
 
     private WebSocketChannelPoolManager poolManager;
@@ -68,6 +69,42 @@ public class WebSocketChannelPoolManagerTest {
         return future.getNow();
     }
 
+    private void initWithAuth(String clientSecret) throws Exception {
+        server.stop();
+
+        WslServer.Configuration serverConfig = new WslServer.Configuration("127.0.0.1", 0);
+        serverConfig.proxyUid = SECRET;
+        server = new WslServer().config(serverConfig).start();
+
+        config = new WslLocal.Configuration();
+        config.proxyUri = new URI("ws://127.0.0.1:" + server.port() + "/");
+        config.poolMaxConnections = 4;
+        config.poolIdleSeconds = 900;
+        config.proxyUid = clientSecret;
+        poolManager.init(config, group);
+    }
+
+    @Test
+    public void testAcquireWithAuthReturnsReadyChannel() throws Exception {
+        initWithAuth(SECRET);
+
+        Channel channel = acquire();
+        try {
+            assertTrue("Acquired channel should be authorized and active", channel.isActive());
+        } finally {
+            channel.close();
+        }
+    }
+
+    @Test
+    public void testAcquireFailsWhenAuthRejected() throws Exception {
+        initWithAuth("wrong-secret");
+
+        Future<Channel> future = poolManager.acquire();
+        assertTrue("Rejected acquire should complete", future.await(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertFalse("Rejected authorization must not return a channel", future.isSuccess());
+    }
+
     @Test
     public void testAcquireReturnsHandshakenChannel() throws Exception {
         Channel channel = acquire();
@@ -100,13 +137,15 @@ public class WebSocketChannelPoolManagerTest {
 
     @Test
     public void testReleaseAndAcquireReusesChannel() throws Exception {
+        initWithAuth(SECRET);
+
         Channel first = acquire();
         poolManager.release(first);
         Thread.sleep(500);
 
         Channel second = acquire();
         try {
-            assertSame("Released channel should be reused", first, second);
+            assertSame("Released authorized channel should be reused without re-authorizing", first, second);
         } finally {
             poolManager.release(second);
         }

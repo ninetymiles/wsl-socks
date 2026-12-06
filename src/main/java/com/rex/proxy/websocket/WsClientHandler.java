@@ -1,7 +1,6 @@
 package com.rex.proxy.websocket;
 
 import com.rex.proxy.WslLocal;
-import com.rex.proxy.websocket.control.ControlAuthBuilder;
 import com.rex.proxy.websocket.control.ControlMessage;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
@@ -13,11 +12,11 @@ import io.netty.util.concurrent.ScheduledFuture;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.Base64;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Handle control messages from WebSocket server.
+ * Handle control messages of one tunnel over a pooled WebSocket connection.
+ * The connection is already authorized when this handler is added, so it sends connect directly.
  * Note: Requires WsProxyControlCodec in the pipeline before this handler to convert TextWebSocketFrame to ControlMessage.
  */
 public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage> {
@@ -33,22 +32,16 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
     private final Channel mSocksChannel; // Accepted socks client
     private final String mDstAddress;
     private final int mDstPort;
-    private final String mSecret;
-    private final boolean mReused; // Reused pooled connection is already authorized
     private final Runnable mConnectTimeout; // Invoked when no connect response arrives in time
 
-    private byte[] mNonce;
-    private boolean mAuthSent;
     private boolean mConnectSent;
     private ScheduledFuture<?> mTimeoutFuture;
 
-    public WsClientHandler(Channel channel, String dstAddr, int dstPort, String secret, boolean reused, Runnable connectTimeout) {
-        sLogger.trace("<init> dstAddr={} dstPort={} reused={}", dstAddr, dstPort, reused);
+    public WsClientHandler(Channel channel, String dstAddr, int dstPort, Runnable connectTimeout) {
+        sLogger.trace("<init> dstAddr={} dstPort={}", dstAddr, dstPort);
         mSocksChannel = channel;
         mDstAddress = dstAddr;
         mDstPort = dstPort;
-        mSecret = secret;
-        mReused = reused;
         mConnectTimeout = connectTimeout;
     }
 
@@ -62,75 +55,43 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
     @Override // ChannelInboundHandler
     public void handlerAdded(ChannelHandlerContext ctx) throws Exception {
         super.handlerAdded(ctx);
-        sLogger.trace("WsClientHandler added to pipeline, reused={}", mReused);
+        sLogger.trace("WsClientHandler added to pipeline");
 
-        // A reused connection is already authorized, and a connection without auth can connect directly.
-        // Only a new connection with auth must wait for hello and finish authorization first.
-        if (mReused || mSecret == null) {
-            sendConnectRequest(ctx);
-            scheduleTimeout(ctx);
-        }
+        sendConnectRequest(ctx);
+        scheduleTimeout(ctx);
     }
 
     @Override // SimpleChannelInboundHandler
     protected void channelRead0(ChannelHandlerContext ctx, ControlMessage response) throws Exception {
         sLogger.trace("read msg:{}", response);
 
-        if ("response".equalsIgnoreCase(response.type)) {
-            cancelTimeout();
-            if ("success".equalsIgnoreCase(response.action)) {
-                // Success
-                sLogger.debug("Relay {} with {}", mSocksChannel, ctx.channel());
-                ctx.channel().attr(ATTR_ESTABLISHED).set(true);
-                //ctx.pipeline().addLast(new LoggingHandler(LogLevel.DEBUG)); // Print relayed data
-                ctx.pipeline().addLast(new WsProxyWsToRaw(mSocksChannel));
-                mSocksChannel.pipeline().addLast(new WsProxyRawToWs(ctx.channel()));
-
-                // XXX: Fire event on pipeline, make sure deliver to all the handlers
-                ctx.pipeline().fireUserEventTriggered(WslLocal.RemoteStateEvent.REMOTE_READY);
-
-                // Remove this handler after successful connection setup
-                ctx.pipeline().remove(this);
-            } else {
-                // Failure
-                sLogger.warn("WsClient got response {}", response.action);
-                ctx.pipeline().fireUserEventTriggered(WslLocal.RemoteStateEvent.REMOTE_FAILED);
-
-                // Close the socket immediately, avoid server left in TIME_WAIT state
-                ctx.writeAndFlush(Unpooled.EMPTY_BUFFER)
-                        .addListener(ChannelFutureListener.CLOSE);
-            }
-        } else if ("authorized".equalsIgnoreCase(response.type)) {
-            // Authorization successful, now send connect request
-            sLogger.debug("Authorization successful, sending connect request");
-            sendConnectRequest(ctx);
-            scheduleTimeout(ctx);
-        } else if ("hello".equalsIgnoreCase(response.type)) {
-            if (response.token != null) {
-                mNonce = Base64.getDecoder().decode(response.token);
-            }
-
-            // New connection with auth, finish authorization before connecting
-            if (mSecret != null && !mAuthSent && !mConnectSent) {
-                sendAuthorization(ctx);
-            }
+        if (!"response".equalsIgnoreCase(response.type)) {
+            return;
         }
-    }
 
-    /**
-     * Send authorization message to server (new protocol)
-     */
-    private void sendAuthorization(ChannelHandlerContext ctx) {
-        mAuthSent = true;
-        ControlMessage authMsg = new ControlMessage();
-        authMsg.type = "authorization";
-        // Token = HMAC(secret, nonce)
-        authMsg.token = new ControlAuthBuilder()
-                .setSecret(mSecret)
-                .setNonce(mNonce)
-                .build();
-        sLogger.trace("Send authorization");
-        ctx.writeAndFlush(authMsg);
+        cancelTimeout();
+        if ("success".equalsIgnoreCase(response.action)) {
+            // Success
+            sLogger.debug("Relay {} with {}", mSocksChannel, ctx.channel());
+            ctx.channel().attr(ATTR_ESTABLISHED).set(true);
+            //ctx.pipeline().addLast(new LoggingHandler(LogLevel.DEBUG)); // Print relayed data
+            ctx.pipeline().addLast(new WsProxyWsToRaw(mSocksChannel));
+            mSocksChannel.pipeline().addLast(new WsProxyRawToWs(ctx.channel()));
+
+            // XXX: Fire event on pipeline, make sure deliver to all the handlers
+            ctx.pipeline().fireUserEventTriggered(WslLocal.RemoteStateEvent.REMOTE_READY);
+
+            // Remove this handler after successful connection setup
+            ctx.pipeline().remove(this);
+        } else {
+            // Failure
+            sLogger.warn("WsClient got response {}", response.action);
+            ctx.pipeline().fireUserEventTriggered(WslLocal.RemoteStateEvent.REMOTE_FAILED);
+
+            // Close the socket immediately, avoid server left in TIME_WAIT state
+            ctx.writeAndFlush(Unpooled.EMPTY_BUFFER)
+                    .addListener(ChannelFutureListener.CLOSE);
+        }
     }
 
     /**
