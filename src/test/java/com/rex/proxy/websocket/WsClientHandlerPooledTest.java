@@ -84,15 +84,88 @@ public class WsClientHandlerPooledTest {
         newChannel();
         assertNotNull(readOutbound());
 
-        ControlMessage success = new ControlMessage();
-        success.type = "response";
-        success.action = "success";
+        ControlMessage success = success(7);
         writeInbound(success);
 
         assertTrue("Channel should stay active after success", wsChannel.isActive());
         assertNotNull("Should install WebSocket to raw handler",
                 wsChannel.pipeline().get(WsProxyWsToRaw.class));
         assertEquals(Boolean.TRUE, wsChannel.attr(WsClientHandler.ATTR_ESTABLISHED).get());
+        assertNotNull("Handler must stay in the pipeline to receive closed",
+                wsChannel.pipeline().get(WsClientHandler.class));
+    }
+
+    @Test
+    public void testMatchingClosedClosesLocalConnection() {
+        newChannel();
+        assertNotNull(readOutbound());
+        writeInbound(success(7));
+        assertTrue(localChannel.isActive());
+
+        writeInbound(closed(7));
+
+        assertFalse("Matching closed must close the local connection", localChannel.isActive());
+        assertTrue("Closed event must keep the WebSocket", wsChannel.isActive());
+    }
+
+    @Test
+    public void testStaleClosedIsIgnored() {
+        newChannel();
+        assertNotNull(readOutbound());
+        writeInbound(success(7));
+
+        writeInbound(closed(6));
+
+        assertTrue("Stale closed must not close the local connection", localChannel.isActive());
+        assertTrue("Stale closed must keep the WebSocket", wsChannel.isActive());
+    }
+
+    @Test
+    public void testMissingGenerationKeepsWorking() {
+        newChannel();
+        assertNotNull(readOutbound());
+
+        ControlMessage success = new ControlMessage();
+        success.type = "response";
+        success.action = "success";
+        writeInbound(success);
+
+        assertTrue("Old server success must keep the WebSocket", wsChannel.isActive());
+        assertNotNull("Tunnel handlers must still be installed", wsChannel.pipeline().get(WsProxyWsToRaw.class));
+
+        // Without a generation no closed event can match
+        writeInbound(closed(1));
+        assertTrue("Missing generation must not close the local connection", localChannel.isActive());
+    }
+
+    @Test
+    public void testLegacyPipelineIgnoresClosedEvent() {
+        newChannel();
+        assertNotNull(readOutbound());
+        writeInbound(success(7));
+
+        // A legacy client removes the handler after success and never sees the event
+        wsChannel.pipeline().remove(WsClientHandler.class);
+        writeInbound(closed(7));
+
+        assertTrue("Legacy pipeline must keep the WebSocket", wsChannel.isActive());
+        assertTrue("Legacy pipeline must not close the local connection", localChannel.isActive());
+    }
+
+    private ControlMessage success(int generation) {
+        ControlMessage success = new ControlMessage();
+        success.type = "response";
+        success.action = "success";
+        success.generation = generation;
+        return success;
+    }
+
+    private ControlMessage closed(int generation) {
+        ControlMessage event = new ControlMessage();
+        event.type = "event";
+        event.action = "closed";
+        event.generation = generation;
+        return event;
     }
 
     @Test

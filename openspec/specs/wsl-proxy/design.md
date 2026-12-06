@@ -91,9 +91,10 @@ WslLocal 入站
 | C→S | `authorization` | `type`、`token=HMAC(secret, nonce)` | 连接级授权，成功后该连接后续 `connect` 不再需要 token |
 | S→C | `authorized` | `type` | 连接级授权成功 |
 | C→S | `connect` | `type=request`、`action=connect`、`address`、`port`、可选 `token` | 请求连接目标；未授权时可携带逐请求 token |
-| S→C | `success` | `type=response`、`action=success` | 目标已连接，随后进入二进制转发 |
+| S→C | `success` | `type=response`、`action=success`、`generation` | 目标已连接，`generation` 标识本次隧道，随后进入二进制转发 |
 | S→C | `failure` | `type=response`、`action=failure` | 目标连接失败，服务端随后关闭 WebSocket |
 | S→C | `reject` | `type=response`、`action=reject` | token 校验失败，服务端随后关闭连接 |
+| S→C | `closed` | `type=event`、`action=closed`、`generation` | 当前目标正常关闭；WebSocket 与授权状态保留，可继续复用 |
 | C→S | `disconnect` | `type=request`、`action=disconnect` | 释放当前目标，保留 WebSocket 与授权状态 |
 | 双向 | `echo` | `type=request` → `type=response` | 测试/探测用；不参与代理流程，不校验授权 |
 
@@ -111,7 +112,7 @@ WslLocal 入站
 - `WsProxyControlCodec` 在入站方向把任意 `TextWebSocketFrame` 反序列化为 `ControlMessage`，不校验字段。
 - `type`/`action` 无法识别时，服务端记录 WARN 并忽略，连接保持可用。
 - 非法 JSON、`null` 或字段类型不匹配会抛异常，经 `exceptionCaught` 关闭连接。
-- 控制消息没有版本号、请求 id 或错误码/reason；双协议共存依靠“是否发送 `authorization`”和连接状态推断。
+- 控制消息没有版本号、请求 id 或错误码/reason；双协议共存依靠“是否发送 `authorization`”和连接状态推断。`generation` 仅用于关联 `success` 与 `closed`，标识同一条 WebSocket 上的当前隧道。
 
 ### 状态机
 
@@ -123,6 +124,7 @@ WslLocal 入站
   |                                   v
   |                             [ESTABLISHED] --local close--> send disconnect --> release
   |                                   |
+  |                                   '--closed(gen match)--> close local --> send disconnect --> release
   '--acquire fail / timeout-----------'--> report failure (close WS or local)
 ```
 
@@ -133,6 +135,7 @@ WslLocal 入站
   ^                    |  \--failure--> WS close
   |                    |
   +---disconnect-------+  close target, keep WS + authorization
+[ESTABLISHED] --target close--> send closed, keep WS + authorization
 [ESTABLISHED] --WS close--> [DEAD] (close target)
 ```
 
@@ -156,12 +159,13 @@ WslLocal 入站
 1. `acquire()` 等待池返回已 ready 的通道：WS 握手完成，且在服务端要求授权时授权完成。
 2. ready 之前由 `WsChannelAuthenticator` 完成授权：等待 `hello`；带 nonce 时发送 `authorization` 并等待 `authorized`；无 nonce 表示服务端未要求授权，直接 ready；`reject`、非法响应或超时使 ready 失败并关闭连接。未配置 `proxyUid` 时握手完成即 ready，不发送 `authorization`。
 3. 在通道事件循环上装配 `stateHandler` 与 `WsClientHandler`；`WsClientHandler` 已不关心授权，装配后直接发送 `connect`。
-4. 收到 `success` 后挂载 `WsProxyWsToRaw`（WS → 本地）与 `WsProxyRawToWs`（本地 → WS），fire `REMOTE_READY`。
-5. 本地关闭时：
+4. 收到 `success` 后记录其 `generation`，挂载 `WsProxyWsToRaw`（WS → 本地）与 `WsProxyRawToWs`（本地 → WS），fire `REMOTE_READY`；`WsClientHandler` 保留在管线中处理隧道事件。
+5. 收到 `generation` 与当前隧道一致的 `closed`：关闭本地连接，随后走本地关闭路径发送 `disconnect` 并归还池；`generation` 不匹配的迟到事件忽略。
+6. 本地关闭时：
    - 已建链成功：发送 `disconnect`，写成功后调用池 `release`。
    - 未建链成功：直接关闭 WebSocket，不入池。
-6. 复用连接在 10 秒内没有 `connect` 响应：关闭该连接，重试一次新建连接；仍失败则上报 `REMOTE_FAILED`。
-7. 装配失败或 acquire 失败：向入站上报 `REMOTE_FAILED`，关闭/回收通道。
+7. 复用连接在 10 秒内没有 `connect` 响应：关闭该连接，重试一次新建连接；仍失败则上报 `REMOTE_FAILED`。
+8. 装配失败或 acquire 失败：向入站上报 `REMOTE_FAILED`，关闭/回收通道。
 
 ### 复用判定
 
@@ -176,17 +180,17 @@ WslLocal 入站
 | `ws.nonce` | 每连接 32 字节 nonce，`handlerAdded` 时生成 |
 | `ws.authorized` | 连接级授权标记，初始 false |
 | `ws.target` | 当前目标 `Channel`，无目标时为 null |
-| `ws.generation` | 单调递增的建链代次，用于丢弃迟到的 connect 结果 |
+| `ws.generation` | 单调递增的建链代次，用于丢弃迟到的 connect 结果，并作为 `success`/`closed` 的隧道标识 |
 
 目标生命周期：
 
 1. 收到 `connect`：先校验授权（已授权则跳过）；然后 `closeTarget` 关闭上一个目标并递增 generation；再发起目标 `Bootstrap`。
-2. 目标连接成功：在 WebSocket 事件循环校验 generation 与双方 active，挂载 `WsProxyWsToRaw`，保存 `ATTR_TARGET`，回复 `success`。
+2. 目标连接成功：在 WebSocket 事件循环校验 generation 与双方 active，挂载 `WsProxyWsToRaw`，保存 `ATTR_TARGET`，回复携带 generation 的 `success`。
 3. 目标连接失败：回复 `failure` 并关闭 WebSocket。
 4. 收到 `disconnect`：`closeTarget`，保留 WebSocket 与授权。
 5. WebSocket `channelInactive`：`closeTarget`。
 6. 目标通道空闲 900 秒：`IdleStateHandler` 关闭目标；WebSocket 保持。
-7. 目标正常关闭：`onTargetClosed` 移除 WS 侧转发 handler，清空 `ATTR_TARGET`；**不通知客户端**。
+7. 目标正常关闭：`onTargetClosed` 仅在 generation 未变且仍是当前目标时移除 WS 侧转发 handler、清空 `ATTR_TARGET`，并发送携带该 generation 的 `closed`；WebSocket 与授权状态保留。由 `disconnect`、新 `connect`、WebSocket 关闭或 connect 失败导致的目标关闭不发送 `closed`。
 
 `closeTarget` 会移除目标侧的 `WsProxyRawToWs`、关闭目标、移除 WS 侧的 `WsProxyWsToRaw`，并递增 generation 使在途 connect 失效。
 
@@ -206,12 +210,12 @@ WslLocal 入站
 | 本地关闭（建链前） | 关 | 关，不入池 | 关 | generation 保护，晚到目标被关闭 |
 | 客户端 WS 关闭 | 关 | 关 | TCP 关 | `channelInactive` → 关闭 |
 | 服务端 WS 关闭 | 客户端 listener 关闭 | 关 | 关 | `channelInactive` → 关闭 |
-| 目标正常关闭 | **不通知** | **不通知** | 保持 | 关 |
+| 目标正常关闭 | 关（收到 `closed` 后关闭） | 保持，归还池 | 保持 | 关 |
 | 目标 connect 失败 | 失败响应 | 关 | 关 | 失败 |
 | 服务端 `disconnect` | 保持 | 保持 | 保持 | 关 |
-| 目标空闲 900s | 保持 | 保持 | 保持 | 关 |
+| 目标空闲 900s | 关（收到 `closed` 后关闭） | 保持，归还池 | 保持 | 关 |
 
-当前唯一没有闭合的箭头是“目标正常关闭 → 客户端”。这是池化后无法靠关闭 WS 表达 EOF 的结构性限制。
+目标正常关闭的箭头由 `event/closed` 闭合：应用层事件表达隧道级 EOF，因此不必关闭 WebSocket。池化后“关闭 WS 无法复用”的限制不再阻塞该语义。
 
 ## Timeout and Configuration Budget
 
@@ -252,6 +256,7 @@ WslLocal 入站
 
 - 当前客户端要求当前服务端；旧服务端（无连接级授权）不在支持范围，不做 fallback。
 - 当前服务端保持 `proxy2`、hello 格式与逐请求 token 校验不变；不提升子协议版本。
+- `generation` 与 `closed` 向后兼容：旧客户端忽略未知字段与 `type=event`；旧服务端不发送 `closed` 时，新客户端按其现有成功/失败流程工作。服务端可先行部署。
 
 ## Known Gaps (as-built)
 
@@ -259,10 +264,10 @@ WslLocal 入站
 
 | ID | 级别 | 问题 | 证据 | 影响 |
 |---|---|---|---|---|
-| G1 | P0 | 目标正常关闭不通知客户端 | [onTargetClosed](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L242-L257) | 依赖 EOF 的协议在客户端挂起；HTTP 入站无 idle 时可能永久等待 |
+| G1 | P0 | 已解决：目标正常关闭时通过 `closed` 事件通知客户端，保留 WebSocket 与授权 | [onTargetClosed](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L254-L291)、[closed 处理](/src/main/java/com/rex/proxy/websocket/WsClientHandler.java#L64-L76) | 由 `add-ws-target-closed-event` 落地 |
 | G2 | P2 | 等待 `hello`/`authorized` 的计时为固定 10 秒常量，有意不提供配置 | [WsChannelAuthenticator.scheduleTimeout](/src/main/java/com/rex/proxy/websocket/WsChannelAuthenticator.java#L147-L161) | 超时已能快速失败；需要调整时修改常量并发布新版本 |
 | G4 | P0 | `wss` 未配置 `proxyCertVerify` 时 `Boolean` 拆箱 NPE | [PooledWsClientInitializer](/src/main/java/com/rex/proxy/websocket/PooledWsClientInitializer.java#L48-L59) | 使用可信证书但不写该配置的用户无法建链 |
-| G5 | P1 | 目标空闲 900 秒硬编码，且静默关闭合法长连接 | [TARGET_IDLE_SECONDS](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L42) | SSH/IMAP 等空闲长连接被关闭且客户端无通知 |
+| G5 | P1 | 目标空闲 900 秒硬编码，且静默关闭合法长连接 | [TARGET_IDLE_SECONDS](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L42) | SSH/IMAP 等空闲长连接被关闭；客户端现可收到 `closed` 通知 |
 | G6 | P1 | 数据面无 tunnel id/无 drain，复用串流只能尽力避免 | [RawToWs](/src/main/java/com/rex/proxy/websocket/WsProxyRawToWs.java#L28-L38)、[design 历史结论](/openspec/changes/archive/2026-12-05-fix-ws-pool-handler-lifecycle/design.md#L131) | 旧隧道最后若干帧可能写入新隧道 |
 | G7 | P1 | 不实现“未读入站数据”检查：Netty 没有可靠的未读字节 API | [release0](/src/main/java/com/rex/proxy/websocket/WebSocketChannelPoolManager.java#L203-L240) | 不单独开变更；spec 不承诺该检查，隔离由 G6 屏障 + handler 边界 + active 保证 |
 | G8 | P1 | 池为全局单例，`mPool`/`mConfig` 非 volatile | [acquire](/src/main/java/com/rex/proxy/websocket/WebSocketChannelPoolManager.java#L148-L191) | 多实例/跨线程 init 与 acquire 存在可见性与互相 shutdown 风险 |

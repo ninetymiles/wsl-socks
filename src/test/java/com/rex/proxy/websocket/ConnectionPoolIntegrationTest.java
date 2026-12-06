@@ -19,10 +19,13 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -70,6 +73,58 @@ public class ConnectionPoolIntegrationTest {
             local.stop();
             server.stop();
             echoServer.stop();
+        }
+    }
+
+    @Test
+    public void testTargetClosedPropagatesEofAndKeepsPooledConnection() throws Exception {
+        EchoServer echoServer = new EchoServer().start();
+        ServerSocket closeServer = new ServerSocket(0);
+        final CountDownLatch served = new CountDownLatch(1);
+        Thread acceptor = new Thread(() -> {
+            try (Socket socket = closeServer.accept()) {
+                socket.getOutputStream().write("bye".getBytes(StandardCharsets.UTF_8));
+                socket.getOutputStream().flush();
+                served.countDown();
+            } catch (IOException ignored) {
+                // Closed by the test
+            }
+        });
+        acceptor.setDaemon(true);
+        acceptor.start();
+
+        WslServer server = new WslServer()
+                .config(new WslServer.Configuration("127.0.0.1", 0))
+                .start();
+        WslLocal.Configuration config = new WslLocal.Configuration();
+        config.bindAddress = "127.0.0.1";
+        config.bindPort = 0;
+        config.proxyUri = new URI("ws://127.0.0.1:" + server.port() + "/");
+        WslLocal local = new WslLocal().config(config).start();
+
+        try {
+            // Prepare one known pooled connection so the first tunnel must reuse it
+            Channel pooled = poolManager.acquire().get(10, TimeUnit.SECONDS);
+            poolManager.release(pooled);
+            Thread.sleep(300);
+
+            // Target writes then closes, the SOCKS client must receive the data and EOF
+            assertEquals("bye", socksReadUntilEof(local.port(), "127.0.0.1", closeServer.getLocalPort()));
+            assertTrue("Target should have been served", served.await(5, TimeUnit.SECONDS));
+
+            // A target close must not close the WebSocket, it goes back to the pool
+            for (int i = 0; i < 20; i++) {
+                assertTrue("Target close must not close the pooled WebSocket", pooled.isActive());
+                Thread.sleep(50);
+            }
+
+            // The same local proxy keeps serving through the pooled connection
+            socksEcho(local.port(), "127.0.0.1", echoServer.port(), "after-closed-event");
+        } finally {
+            local.stop();
+            server.stop();
+            echoServer.stop();
+            closeServer.close();
         }
     }
 
@@ -197,6 +252,41 @@ public class ConnectionPoolIntegrationTest {
             byte[] echo = new byte[data.length];
             in.readFully(echo);
             assertArrayEquals(data, echo);
+        } finally {
+            client.close();
+        }
+    }
+
+    private String socksReadUntilEof(int proxyPort, String host, int targetPort) throws Exception {
+        Socket client = new Socket();
+        try {
+            client.connect(new InetSocketAddress("127.0.0.1", proxyPort), 3000);
+            client.setSoTimeout(5000);
+            DataOutputStream out = new DataOutputStream(client.getOutputStream());
+            DataInputStream in = new DataInputStream(client.getInputStream());
+
+            out.write(new byte[] { 0x05, 0x01, 0x00 });
+            assertEquals(0x05, in.readUnsignedByte());
+            assertEquals(0x00, in.readUnsignedByte());
+
+            out.writeByte(0x05);
+            out.writeByte(0x01);
+            out.writeByte(0x00);
+            out.writeByte(0x01);
+            out.write(InetAddress.getByName(host).getAddress());
+            out.writeShort(targetPort);
+
+            byte[] response = new byte[10];
+            in.readFully(response);
+            assertEquals(0x00, response[1]);
+
+            ByteArrayOutputStream received = new ByteArrayOutputStream();
+            byte[] buffer = new byte[64];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                received.write(buffer, 0, read);
+            }
+            return new String(received.toByteArray(), StandardCharsets.UTF_8);
         } finally {
             client.close();
         }

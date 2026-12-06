@@ -37,9 +37,12 @@
 备选方案：
 
 - 关闭 WebSocket：实现最简单，但每次目标 EOF 都损失一条连接，否决。
+- 用 WebSocket Close 帧携带自定义状态码（4000–4999 私有段）表达目标关闭：状态码确实可自定义（RFC 6455 §5.5.1，除 1005/1006/1015 外的 1000–4999 可发送），但 close 帧是连接级终止信号，不是连接内事件。按 RFC 6455 §7.1.1，完成关闭握手后整条连接即关闭，不存在“只结束当前隧道、保留连接给下一条隧道”的语义。落地时关闭握手还会被 Netty 的 `WebSocketClientProtocolHandler` / `WebSocketServerProtocolHandler` 接管，业务 handler（`BinaryWebSocketFrame`、`ControlMessage`）收不到该帧，只能观察到 channel 关闭：结果仍是每次目标 EOF 都重建 TCP/TLS/WS 并重新授权，旧客户端也会把连接当断开丢弃。该私有状态码只适合“连接级退役”（授权失效、节点下线、服务端 draining），与本变更的隧道级语义分层不同，否决。
 - 数据帧带 sid：能力更强，但需要版本协商与数据面改造，超出本变更范围。
 
 ### D2. 用 generation 关联 `success` 与 `closed`
+
+本决策不新增计数器：`generation` 完全复用 `fix-ws-pool-handler-lifecycle` 引入的每 WebSocket `ATTR_GENERATION`，递增点（`handleConnect`、`closeTarget`）保持不变。此前它只是服务端私有状态、不上线缆（见 `fix-ws-liveness` 的设计），本变更仅把它提升为协议关联 id：服务端在 `success` 回显、在 `closed` 携带，客户端保存后做相等比较。
 
 - 服务端 `success` 响应增加 `generation`：复用 `ATTR_GENERATION` 的当前值。
 - `closed` 事件携带同一 generation。

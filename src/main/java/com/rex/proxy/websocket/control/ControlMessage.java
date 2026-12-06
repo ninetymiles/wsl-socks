@@ -31,9 +31,14 @@ package com.rex.proxy.websocket.control;
  * TOKEN = HMAC.init(SECRET).update(NONCE).update(address).update(port)
  *
  * If token valid (or connection already authorized) and proxy connection success:
- * S -> C {'type':'response', 'action':'success'}
+ * S -> C {'type':'response', 'action':'success', 'generation':N}
  *
  * After success response, all the BinaryWebSocketFrame traffics will tunnel between client and proxy host
+ *
+ * When the current target connection is closed normally, server notifies the client without closing the WebSocket:
+ * S -> C {'type':'event', 'action':'closed', 'generation':N}
+ *
+ * generation correlates success with closed, it identifies the current tunnel of a reused WebSocket.
  *
  * If proxy connection failed, server will send failure response, and force shutdown the socket after 3 seconds timeout,
  * client should close the socket immediately when receive the message.
@@ -49,4 +54,5 @@ public class ControlMessage {
     public String token;
     public String address;
     public Integer port;
+    public Integer generation; // Only used by success response and closed event
 }

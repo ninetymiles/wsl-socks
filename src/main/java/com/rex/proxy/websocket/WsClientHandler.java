@@ -36,6 +36,8 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
 
     private boolean mConnectSent;
     private ScheduledFuture<?> mTimeoutFuture;
+    // Generation of the current tunnel, received from success and matched against closed
+    private int mGeneration = -1;
 
     public WsClientHandler(Channel channel, String dstAddr, int dstPort, Runnable connectTimeout) {
         sLogger.trace("<init> dstAddr={} dstPort={}", dstAddr, dstPort);
@@ -65,6 +67,16 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
     protected void channelRead0(ChannelHandlerContext ctx, ControlMessage response) throws Exception {
         sLogger.trace("read msg:{}", response);
 
+        // Server notifies the end of the current target, the WebSocket stays reusable.
+        // Ignore a late event that belongs to a previous tunnel.
+        if ("event".equalsIgnoreCase(response.type) && "closed".equalsIgnoreCase(response.action)) {
+            if (response.generation != null && response.generation == mGeneration) {
+                sLogger.debug("Target closed by remote, close local {}", mSocksChannel);
+                mSocksChannel.close();
+            }
+            return;
+        }
+
         if (!"response".equalsIgnoreCase(response.type)) {
             return;
         }
@@ -73,6 +85,9 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
         if ("success".equalsIgnoreCase(response.action)) {
             // Success
             sLogger.debug("Relay {} with {}", mSocksChannel, ctx.channel());
+            if (response.generation != null) {
+                mGeneration = response.generation;
+            }
             ctx.channel().attr(ATTR_ESTABLISHED).set(true);
             //ctx.pipeline().addLast(new LoggingHandler(LogLevel.DEBUG)); // Print relayed data
             ctx.pipeline().addLast(new WsProxyWsToRaw(mSocksChannel));
@@ -81,8 +96,7 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
             // XXX: Fire event on pipeline, make sure deliver to all the handlers
             ctx.pipeline().fireUserEventTriggered(WslLocal.RemoteStateEvent.REMOTE_READY);
 
-            // Remove this handler after successful connection setup
-            ctx.pipeline().remove(this);
+            // Stay in the pipeline to handle the closed event of this tunnel
         } else {
             // Failure
             sLogger.warn("WsClient got response {}", response.action);

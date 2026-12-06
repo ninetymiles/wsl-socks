@@ -43,11 +43,17 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
 
     private final EventLoopGroup mWorkerGroup;
     private final WslServer.Configuration mConfig;
+    private final int mTargetIdleSeconds;
 
     public WsProxyControlHandler(EventLoopGroup group, WslServer.Configuration config) {
+        this(group, config, TARGET_IDLE_SECONDS);
+    }
+
+    WsProxyControlHandler(EventLoopGroup group, WslServer.Configuration config, int targetIdleSeconds) {
         sLogger.trace("group={} config={}", group, config);
         mWorkerGroup = group;
         mConfig = config;
+        mTargetIdleSeconds = targetIdleSeconds;
     }
 
     @Override // SimpleChannelInboundHandler
@@ -120,7 +126,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                         // XXX: ch.remoteAddress always null here
                         // connect future will get valid remote address
                         sLogger.trace("proxy {} - {}", ctx.channel().remoteAddress(), ch.remoteAddress());
-                        ch.pipeline().addLast(new IdleStateHandler(0, 0, TARGET_IDLE_SECONDS) {
+                        ch.pipeline().addLast(new IdleStateHandler(0, 0, mTargetIdleSeconds) {
                             @Override
                             protected void channelIdle(ChannelHandlerContext targetCtx, IdleStateEvent evt) throws Exception {
                                 sLogger.debug("target idle timeout {}, closing", targetCtx.channel().remoteAddress());
@@ -165,6 +171,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                                 ControlMessage resp = new ControlMessage();
                                 resp.type = "response";
                                 resp.action = "success";
+                                resp.generation = gen;
                                 ctx.writeAndFlush(resp);
                                 sLogger.debug("proxy connect {}:{} success, remote={}", msg.address, msg.port, target.remoteAddress());
                             }
@@ -251,7 +258,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
      * Remove the WebSocket side handler when the target socket is closed by peer.
      * Ignored when the generation advanced, so an old target never disturbs a new tunnel.
      */
-    private void onTargetClosed(final ChannelHandlerContext ctx, final Channel target, final int gen) {
+    void onTargetClosed(final ChannelHandlerContext ctx, final Channel target, final int gen) {
         ctx.channel().eventLoop().execute(new Runnable() {
             @Override
             public void run() {
@@ -263,9 +270,24 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                     if (ctx.pipeline().get(WsProxyWsToRaw.class) != null) {
                         ctx.pipeline().remove(WsProxyWsToRaw.class);
                     }
+                    sendTargetClosed(ctx, gen);
                 }
             }
         });
+    }
+
+    /**
+     * Notify the client that the current target closed, the WebSocket stays reusable.
+     */
+    private void sendTargetClosed(ChannelHandlerContext ctx, int gen) {
+        if (!ctx.channel().isActive()) {
+            return;
+        }
+        ControlMessage event = new ControlMessage();
+        event.type = "event";
+        event.action = "closed";
+        event.generation = gen;
+        ctx.writeAndFlush(event);
     }
 
     private static AtomicInteger generation(ChannelHandlerContext ctx) {

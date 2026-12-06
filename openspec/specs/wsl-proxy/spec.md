@@ -116,7 +116,7 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 ### Requirement: 控制消息协议
 
-数据面转发前，双方 SHALL 通过文本 JSON 控制消息完成握手、授权与建链。控制消息包含 `type`、`action`、`token`、`address`、`port` 字段。隧道建链成功后，客户端 SHALL 能在归还连接前通过控制消息通知服务端结束当前目标连接；服务端 SHALL 只关闭目标连接，保留 WebSocket 连接及其授权状态。
+数据面转发前，双方 SHALL 通过文本 JSON 控制消息完成握手、授权与建链。控制消息包含 `type`、`action`、`token`、`address`、`port`、`generation` 字段，其中 `generation` 仅用于建链成功响应与目标关闭事件。隧道建链成功后，客户端 SHALL 能在归还连接前通过控制消息通知服务端结束当前目标连接；服务端 SHALL 只关闭目标连接，保留 WebSocket 连接及其授权状态。
 
 #### Scenario: 服务端下发 hello
 
@@ -126,7 +126,12 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 #### Scenario: 建链成功
 
 - **WHEN** 服务端成功连接目标地址
-- **THEN** 服务端回复 `{"type":"response","action":"success"}`，随后双方开始二进制帧转发
+- **THEN** 服务端回复 `{"type":"response","action":"success","generation":<n>}`，随后双方开始二进制帧转发
+
+#### Scenario: 目标关闭事件
+
+- **WHEN** 服务端当前目标连接正常关闭
+- **THEN** 服务端发送 `{"type":"event","action":"closed","generation":<n>}`
 
 #### Scenario: 建链失败
 
@@ -287,7 +292,7 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 ### Requirement: 数据面转发
 
-隧道内的目标流量 SHALL 以 WebSocket 二进制帧承载，单帧负载上限 65535 字节，超出部分 SHALL 拆分。WebSocket 连接关闭时，服务端 SHALL 关闭当前目标连接并移除转发状态。同一 WebSocket 被复用于新目标前，服务端 SHALL 关闭上一个目标连接并停止其数据写入。
+隧道内的目标流量 SHALL 以 WebSocket 二进制帧承载，单帧负载上限 65535 字节，超出部分 SHALL 拆分。WebSocket 连接关闭时，服务端 SHALL 关闭当前目标连接并移除转发状态。同一 WebSocket 被复用于新目标前，服务端 SHALL 关闭上一个目标连接并停止其数据写入。目标正常关闭时，服务端 SHALL 通过 `closed` 事件通知客户端。
 
 #### Scenario: 大块数据拆分
 
@@ -303,7 +308,7 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 - **WHEN** 服务端目标连接正常关闭
 - **THEN** 服务端移除 WebSocket 侧的转发 handler，保持 WebSocket 与授权状态
-- **AND** 当前实现不向客户端发送“目标已关闭”的控制消息（见 design.md 的 Known gaps）
+- **AND** 服务端向客户端发送携带该隧道 generation 的 `closed` 事件
 
 #### Scenario: 同一连接上再次建链
 
@@ -320,6 +325,43 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 - **WHEN** 未收到释放消息（旧客户端或消息丢失），且目标连接连续 900 秒没有任何往来数据
 - **THEN** 服务端关闭该目标连接，隧道本身保持存活可复用
+- **AND** 服务端按目标关闭语义通知客户端
+
+### Requirement: 目标关闭通知
+
+服务端 SHALL 仅在当前目标正常关闭时发送 `closed` 事件；`success` 响应与 `closed` 事件 SHALL 携带同一个 generation。客户端 SHALL 保存本次隧道的 generation，并只处理 generation 匹配的 `closed` 事件。旧客户端 SHALL 能忽略新增字段与未知事件而不中断连接。
+
+#### Scenario: 正常关闭通知
+
+- **WHEN** 目标连接在建链成功后正常关闭，且该目标仍是当前隧道
+- **THEN** 服务端发送 `{"type":"event","action":"closed","generation":<n>}`
+- **AND** 服务端保持 WebSocket 连接与授权状态，允许后续复用
+
+#### Scenario: 客户端处理匹配事件
+
+- **WHEN** 客户端收到 generation 与当前隧道一致的 `closed` 事件
+- **THEN** 客户端关闭本地连接
+- **AND** 通过既有本地关闭路径发送 `disconnect` 并归还 WebSocket 连接
+
+#### Scenario: 迟到事件被忽略
+
+- **WHEN** 客户端收到 generation 与当前隧道不一致的 `closed` 事件
+- **THEN** 客户端忽略该事件，不关闭本地连接
+
+#### Scenario: 旧客户端兼容
+
+- **WHEN** 旧客户端收到 `type=event` 或额外的 `generation` 字段
+- **THEN** 旧客户端忽略未知 type 与未知字段，连接保持可用
+
+#### Scenario: 不发送关闭事件的目标关闭
+
+- **WHEN** 目标关闭由 `disconnect`、新的 `connect`、WebSocket 关闭或 connect 失败引起
+- **THEN** 服务端不发送 `closed` 事件
+
+#### Scenario: 旧服务端兼容
+
+- **WHEN** 新客户端连接不支持 `generation` 与 `closed` 的旧服务端
+- **THEN** 客户端按现有成功/失败流程工作，不依赖目标关闭通知
 
 ### Requirement: 超时与失败语义
 
