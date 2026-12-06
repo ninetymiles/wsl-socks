@@ -211,7 +211,7 @@ WslLocal 入站
 | 客户端 WS 关闭 | 关 | 关 | TCP 关 | `channelInactive` → 关闭 |
 | 服务端 WS 关闭 | 客户端 listener 关闭 | 关 | 关 | `channelInactive` → 关闭 |
 | 目标正常关闭 | 关（收到 `closed` 后关闭） | 保持，归还池 | 保持 | 关 |
-| 目标 connect 失败 | 失败响应 | 关 | 关 | 失败 |
+| 目标 connect 失败 | 失败响应 | 保持，归还池 | 保持 | 失败 |
 | 服务端 `disconnect` | 保持 | 保持 | 保持 | 关 |
 | 目标空闲 900s | 关（收到 `closed` 后关闭） | 保持，归还池 | 保持 | 关 |
 
@@ -242,7 +242,7 @@ WslLocal 入站
 ## Error and Logging Semantics
 
 - 入站映射：SOCKS5 `CONNECT` 失败 → FAILURE + 关闭；HTTP `CONNECT` 失败 → 406 + 关闭；非 CONNECT → 405；HTTP 认证失败/缺失 → 407。
-- 隧道失败：服务端 `failure`/`reject` 后关闭 WebSocket；客户端收到后用 `REMOTE_FAILED` 关闭本地连接。
+- 隧道失败：`failure` 只结束本次目标隧道，WebSocket 与授权保留并归还池；`reject` 关闭 WebSocket。两条路径客户端都用 `REMOTE_FAILED` 关闭本地连接。
 - 日志级别：`INFO` 关键生命周期，`WARN/ERROR` 需要关注的异常，`DEBUG` 排障，`TRACE` 协议细节；生产默认 INFO。
 - 当前实现中，部分正常关闭仍以 WARN 记录（客户端连接丢失、服务端连接丢失）；`HttpServerPathInterceptor` 在 DEBUG 打印 `Proxy-Authorization` 与 credential；`WslServer.Configuration.toString()` 包含 `proxyUid`/`sslKeyPassword`，会被 `WsProxyControlHandler` 构造函数的 TRACE 日志间接输出。这些属于 Known gaps。
 
@@ -276,7 +276,7 @@ WslLocal 入站
 | G11 | P1 | 服务端不强制 `proxy2` 子协议 | [WsServerPathInterceptor](/src/main/java/com/rex/proxy/websocket/WsServerPathInterceptor.java#L40) | 任意 WS 客户端可升级，协议契约不被强制 |
 | G12 | P1 | 默认 `0.0.0.0` 且 auth 可选 | [WslServer.Configuration](/src/main/java/com/rex/proxy/WslServer.java#L39-L48) | 默认暴露开放代理 |
 | G13 | P1 | 无背压 | [RawToWs](/src/main/java/com/rex/proxy/websocket/WsProxyRawToWs.java#L35)、[WsToRaw](/src/main/java/com/rex/proxy/websocket/WsProxyWsToRaw.java#L29) | 计划由 `add-ws-flow-control` 用标准 `autoRead` 背压解决；WS 控制消息可能延迟 |
-| G14 | P1 | 目标失败关闭整条可复用 WS | [failure 分支](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L152) | 计划由 `keep-ws-on-connect-failure` 解决 |
+| G14 | P1 | 已解决：目标失败只结束本次隧道，保留 WebSocket 与授权并归还池；`reject` 仍关闭 | [handleConnectFailure](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L183-L199)、[onConnectFailed](/src/main/java/com/rex/proxy/websocket/PooledWebSocketConnector.java#L189-L206) | 由 `keep-ws-on-connect-failure` 落地 |
 | G15 | P1 | `start/stop` 不关闭现有连接与 EventLoopGroup | [WslLocal.stop](/src/main/java/com/rex/proxy/WslLocal.java#L159-L171)、[WslServer.stop](/src/main/java/com/rex/proxy/WslServer.java#L180-L198) | 内嵌/测试场景线程与连接泄漏 |
 | G16 | P2 | `echo` 在生产 handler 中且不鉴权 | [L68-L70](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L68-L70) | 测试协议进入生产面 |
 | G17 | P2 | HMAC 使用平台默认字符集；token 比较非恒定时间；nonce 用 `java.util.Random` | [ControlAuthBuilder](/src/main/java/com/rex/proxy/websocket/control/ControlAuthBuilder.java#L64-L70)、[nonce](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L187-L188) | 跨平台 token 不一致；安全强度弱 |
@@ -296,12 +296,12 @@ WslLocal 入站
 | hello / 逐请求 token | `WsProxyControlHandlerAuthTest`、`WslServerTest.testProxyAuthReject/Success` | 客户端鉴权端到端、错误 token |
 | 连接级授权 | `WsProxyControlHandlerAuthTest`、`WsClientHandlerPooledTest` | 与真实池化联调 |
 | 建链 + 数据 | `WslServerTest.testProxy*`、`testProxyLargeFrame` | client→server 大帧经真实 WS |
-| 目标生命周期 | `WsProxyControlHandlerTest` 4 例 | 目标 EOF、目标空闲、失败路径 |
+| 目标生命周期 | `WsProxyControlHandlerTest` 8 例、`WsProxyControlHandlerGenerationTest`、`ConnectionPoolIntegrationTest` | 目标 EOF、目标空闲、失败后 WS 复用与归还 |
 | 池容量 / 排队 / 租约 | `WebSocketChannelPoolManagerTest` | 租约取消、归还准入 |
-| 复用端到端 | `ConnectionPoolIntegrationTest` | 鉴权池化、HTTP 入站、并发 |
+| 复用端到端 | `ConnectionPoolIntegrationTest` | 鉴权池化、HTTP 入站、并发、失败目标后复用 |
 | 超时 / 重试 | `testReusedConnectionRetriedAfterConnectTimeout` | 新连接超时、hello/authorized 超时 |
 | 控制消息异常 | 无 | 非法 JSON、`null`、未知字段、重复 hello |
-| 关闭传播 | 无 | 目标关闭 → 客户端、WS 关闭 → 目标、本地 abort |
+| 关闭传播 | 目标关闭 → 客户端（`testTargetClosedSendsClosedEventAndKeepsWebSocket`、`testTargetClosedPropagatesEofAndKeepsPooledConnection`） | WS 关闭 → 目标、本地 abort |
 
 测试质量问题：`WsProxyControlHandlerAuthTest` 会真实访问 `www.example.com`；多处 `Thread.sleep`；固定端口 1234/8007；`WslLocalTest.testAuth` 设置全局 `Authenticator` 不恢复；缺少按消息序列断言的协议契约测试。
 

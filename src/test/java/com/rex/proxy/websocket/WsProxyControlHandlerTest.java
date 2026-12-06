@@ -137,15 +137,29 @@ public class WsProxyControlHandlerTest {
     }
 
     @Test
-    public void testConnectFailureRepliesFailureAndClosesWebSocket() throws Exception {
+    public void testConnectFailureKeepsWebSocketReusable() throws Exception {
+        ChildTracker tracker = new ChildTracker();
+        EchoServer echoServer = new EchoServer().setChildListener(tracker).start();
         Client client = connect();
-        client.send(connectMessage("127.0.0.1", closedPort()));
+        try {
+            client.send(connectMessage("127.0.0.1", closedPort()));
 
-        ControlMessage response = client.awaitResponse();
-        assertEquals("response", response.type);
-        assertEquals("failure", response.action);
-        assertNull("Connect failure must not send a closed event", client.pollEvent(300));
-        assertTrue("WebSocket should be closed after connect failure", client.closed.await(5, TimeUnit.SECONDS));
+            ControlMessage response = client.awaitResponse();
+            assertEquals("response", response.type);
+            assertEquals("failure", response.action);
+            assertNull("Connect failure must not send a closed event", client.pollEvent(300));
+            assertFalse("WebSocket must stay open after connect failure",
+                    client.closed.await(300, TimeUnit.MILLISECONDS));
+
+            // The same WebSocket must serve the next tunnel
+            client.send(connectMessage("127.0.0.1", echoServer.port()));
+            assertEquals("success", client.awaitResponse().action);
+            assertTrue("Target should be connected", tracker.anyOpen.await(5, TimeUnit.SECONDS));
+            client.webSocket.send(ByteString.encodeUtf8("reused"));
+            assertEquals("reused", client.awaitBinary().utf8());
+        } finally {
+            echoServer.stop();
+        }
     }
 
     @Test

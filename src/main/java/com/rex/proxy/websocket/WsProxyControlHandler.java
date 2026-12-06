@@ -182,7 +182,8 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
 
     /**
      * Report a failed target connect only when it still belongs to the current generation.
-     * A late failure from a replaced connect must not close the WebSocket of a newer tunnel.
+     * A late failure from a replaced connect must not disturb the newer tunnel.
+     * The WebSocket stays open and authorized, only this tunnel failed.
      */
     void handleConnectFailure(ChannelHandlerContext ctx, int gen, String address, int port) {
         if (generation(ctx).get() != gen) {
@@ -193,7 +194,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
             ControlMessage resp = new ControlMessage();
             resp.type = "response";
             resp.action = "failure";
-            ctx.writeAndFlush(resp).addListener(ChannelFutureListener.CLOSE);
+            ctx.writeAndFlush(resp);
         }
     }
 

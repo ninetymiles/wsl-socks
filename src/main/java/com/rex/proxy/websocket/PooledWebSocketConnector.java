@@ -106,7 +106,8 @@ public class PooledWebSocketConnector {
                 wsChannel.pipeline().addLast("stateHandler", mStateHandler);
                 WsClientHandler clientHandler = new WsClientHandler(
                         mLocalCtx.channel(), mDstAddr, mDstPort,
-                        () -> onConnectTimeout(attempt, reused));
+                        () -> onConnectTimeout(attempt, reused),
+                        this::onConnectFailed);
                 wsChannel.pipeline().addLast("wsClientHandler", clientHandler);
 
                 mWsCloseListener = future -> {
@@ -183,6 +184,25 @@ public class PooledWebSocketConnector {
                 return;
             }
             reportFailure();
+        }
+
+        /**
+         * The server reported that this target failed to connect. The WebSocket itself is healthy,
+         * so finish this tunnel and return the connection to the pool instead of closing it.
+         */
+        private void onConnectFailed() {
+            if (mFinished) {
+                return;
+            }
+            reportFailure();
+
+            Channel wsChannel = mWsChannel;
+            if (wsChannel == null) {
+                return;
+            }
+            // The tunnel no longer owns the connection, do not let a later close close the local side
+            removeWsCloseListener(wsChannel);
+            WebSocketChannelPoolManager.getInstance().release(wsChannel);
         }
 
         private void removeWsCloseListener(Channel wsChannel) {

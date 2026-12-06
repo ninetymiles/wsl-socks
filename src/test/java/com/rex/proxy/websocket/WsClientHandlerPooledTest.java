@@ -14,6 +14,7 @@ import org.junit.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.*;
 
@@ -26,6 +27,8 @@ public class WsClientHandlerPooledTest {
     private EmbeddedChannel localChannel;
     private EventCapture capture;
     private Gson gson;
+    private final AtomicInteger connectFailedCount = new AtomicInteger();
+    private final Runnable onConnectFailed = connectFailedCount::incrementAndGet;
 
     @Before
     public void setUp() {
@@ -47,7 +50,7 @@ public class WsClientHandlerPooledTest {
         capture = new EventCapture();
         wsChannel = new EmbeddedChannel(
                 new WsProxyControlCodec(),
-                new WsClientHandler(localChannel, "www.example.com", 443, null),
+                new WsClientHandler(localChannel, "www.example.com", 443, null, onConnectFailed),
                 capture);
     }
 
@@ -168,18 +171,39 @@ public class WsClientHandlerPooledTest {
         return event;
     }
 
+    /**
+     * A target failure is delegated to the tunnel, which reports REMOTE_FAILED and returns the
+     * connection to the pool. The handler itself must not close the WebSocket nor send disconnect.
+     */
     @Test
-    public void testFailureReportsRemoteFailed() {
+    public void testFailureReportsRemoteFailedAndReleases() {
         newChannel();
         assertNotNull(readOutbound());
 
-        ControlMessage failure = new ControlMessage();
-        failure.type = "response";
-        failure.action = "reject";
-        writeInbound(failure);
+        writeInbound(response("failure"));
 
-        assertTrue("Failure must report REMOTE_FAILED", capture.events.contains(WslLocal.RemoteStateEvent.REMOTE_FAILED));
-        assertFalse("Failed connection must be closed", wsChannel.isActive());
+        assertEquals("Failure must notify the tunnel exactly once", 1, connectFailedCount.get());
+        assertTrue("Target failure must keep the WebSocket reusable", wsChannel.isActive());
+        assertNull("Target failure must not send any control message", wsChannel.readOutbound());
+    }
+
+    @Test
+    public void testRejectReportsRemoteFailedAndCloses() {
+        newChannel();
+        assertNotNull(readOutbound());
+
+        writeInbound(response("reject"));
+
+        assertTrue("Reject must report REMOTE_FAILED", capture.events.contains(WslLocal.RemoteStateEvent.REMOTE_FAILED));
+        assertFalse("Rejected connection must be closed", wsChannel.isActive());
+        assertEquals("Reject must not be delegated as a reusable failure", 0, connectFailedCount.get());
+    }
+
+    private ControlMessage response(String action) {
+        ControlMessage msg = new ControlMessage();
+        msg.type = "response";
+        msg.action = action;
+        return msg;
     }
 
     private static class EventCapture extends ChannelInboundHandlerAdapter {

@@ -33,18 +33,21 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
     private final String mDstAddress;
     private final int mDstPort;
     private final Runnable mConnectTimeout; // Invoked when no connect response arrives in time
+    private final Runnable mConnectFailed; // Invoked when the server reports this target connect failed
 
     private boolean mConnectSent;
     private ScheduledFuture<?> mTimeoutFuture;
     // Generation of the current tunnel, received from success and matched against closed
     private int mGeneration = -1;
 
-    public WsClientHandler(Channel channel, String dstAddr, int dstPort, Runnable connectTimeout) {
+    public WsClientHandler(Channel channel, String dstAddr, int dstPort,
+                           Runnable connectTimeout, Runnable connectFailed) {
         sLogger.trace("<init> dstAddr={} dstPort={}", dstAddr, dstPort);
         mSocksChannel = channel;
         mDstAddress = dstAddr;
         mDstPort = dstPort;
         mConnectTimeout = connectTimeout;
+        mConnectFailed = connectFailed;
     }
 
     @Override // ChannelInboundHandler
@@ -97,8 +100,14 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
             ctx.pipeline().fireUserEventTriggered(WslLocal.RemoteStateEvent.REMOTE_READY);
 
             // Stay in the pipeline to handle the closed event of this tunnel
+        } else if ("failure".equalsIgnoreCase(response.action)) {
+            // Only this target failed, the WebSocket stays reusable and authorized
+            sLogger.debug("WsClient got target failure response");
+            if (mConnectFailed != null) {
+                mConnectFailed.run();
+            }
         } else {
-            // Failure
+            // Reject or unknown response, the authorization is not trustworthy any more
             sLogger.warn("WsClient got response {}", response.action);
             ctx.pipeline().fireUserEventTriggered(WslLocal.RemoteStateEvent.REMOTE_FAILED);
 

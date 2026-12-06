@@ -16,7 +16,6 @@ import org.junit.Test;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -27,6 +26,8 @@ import static org.junit.Assert.assertTrue;
 public class WsProxyControlHandlerGenerationTest {
 
     private static final AttributeKey<AtomicInteger> ATTR_GENERATION = AttributeKey.valueOf("ws.generation");
+    private static final AttributeKey<Boolean> ATTR_AUTHORIZED = AttributeKey.valueOf("ws.authorized");
+    private static final AttributeKey<io.netty.channel.Channel> ATTR_TARGET = AttributeKey.valueOf("ws.target");
 
     private final Gson mGson = new Gson();
 
@@ -65,7 +66,7 @@ public class WsProxyControlHandlerGenerationTest {
     }
 
     @Test
-    public void testCurrentFailureRepliesAndCloses() {
+    public void testCurrentFailureRepliesFailureAndKeepsWebSocket() {
         generation().set(5);
 
         mHandler.handleConnectFailure(mChannel.pipeline().context(mHandler), 5, "127.0.0.1", 1);
@@ -77,7 +78,21 @@ public class WsProxyControlHandlerGenerationTest {
 
         assertEquals("response", response.type);
         assertEquals("failure", response.action);
-        assertFalse("Current failure must close the WebSocket", mChannel.isActive());
+        assertTrue("Current failure must keep the WebSocket open", mChannel.isActive());
+    }
+
+    @Test
+    public void testFailureKeepsAuthorization() {
+        generation().set(5);
+        mChannel.attr(ATTR_AUTHORIZED).set(true);
+
+        mHandler.handleConnectFailure(mChannel.pipeline().context(mHandler), 5, "127.0.0.1", 1);
+
+        ReferenceCountUtil.release(mChannel.readOutbound());
+        assertEquals("Authorization must survive a target failure", Boolean.TRUE, mChannel.attr(ATTR_AUTHORIZED).get());
+        assertNull("No target must be attached after a failure", mChannel.attr(ATTR_TARGET).get());
+        assertNull("No target relay handler must remain", mChannel.pipeline().get(WsProxyWsToRaw.class));
+        assertTrue("WebSocket must stay open", mChannel.isActive());
     }
 
     private AtomicInteger generation() {

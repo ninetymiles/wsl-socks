@@ -3,6 +3,7 @@ package com.rex.proxy.websocket;
 import com.rex.proxy.WslLocal;
 import com.rex.proxy.WslServer;
 import com.rex.proxy.utils.EchoServer;
+import com.rex.proxy.websocket.control.WsProxyControlCodec;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
@@ -31,6 +32,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static org.junit.Assert.*;
@@ -64,15 +66,145 @@ public class ConnectionPoolIntegrationTest {
         config.bindAddress = "127.0.0.1";
         config.bindPort = 0;
         config.proxyUri = new URI("ws://127.0.0.1:" + server.port() + "/");
+        // Keep a single pooled connection so a request can only proceed when the tunnel is reusable
+        config.poolMaxConnections = 1;
         WslLocal local = new WslLocal().config(config).start();
 
         try {
+            Channel pooled = poolManager.acquire().get(10, TimeUnit.SECONDS);
+            poolManager.release(pooled);
+
+            // A failed target must not throw away the pooled connection
+            socksExpectFailure(local.port(), "127.0.0.1", closedPort());
+            assertTrue("Failed target must keep the pooled WebSocket open", pooled.isActive());
+
             socksEcho(local.port(), "127.0.0.1", echoServer.port(), "first-request");
             socksEcho(local.port(), "127.0.0.1", echoServer.port(), "second-request");
         } finally {
             local.stop();
             server.stop();
             echoServer.stop();
+        }
+    }
+
+    @Test
+    public void testFailureReturnsConnectionToPool() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        WebSocketListener failureListener = new WebSocketListener() {
+            @Override
+            public void onOpen(@NotNull WebSocket webSocket, @NotNull Response response) {
+            }
+
+            @Override
+            public void onMessage(@NotNull WebSocket webSocket, @NotNull String text) {
+                webSocket.send("{\"type\":\"response\",\"action\":\"failure\"}");
+            }
+        };
+        server.enqueue(new MockResponse()
+                .withWebSocketUpgrade(failureListener)
+                .setHeader("Sec-WebSocket-Protocol", "com.rex.websocket.protocol.proxy2"));
+
+        WslLocal.Configuration config = new WslLocal.Configuration();
+        config.bindAddress = "127.0.0.1";
+        config.bindPort = 0;
+        config.proxyUri = new URI("ws://127.0.0.1:" + server.getPort() + "/");
+        config.poolMaxConnections = 1;
+        WslLocal local = new WslLocal().config(config).start();
+
+        try {
+            Channel pooled = poolManager.acquire().get(10, TimeUnit.SECONDS);
+            poolManager.release(pooled);
+
+            EmbeddedChannel localChannel = new EmbeddedChannel(new ChannelInboundHandlerAdapter());
+            AtomicInteger failedCount = new AtomicInteger();
+            CountDownLatch failed = new CountDownLatch(1);
+            PooledWebSocketConnector.connect("127.0.0.1", 1, localChannel.pipeline().firstContext(),
+                    failureFactory(failedCount, failed));
+
+            assertTrue("Local must be told about the failure", failed.await(10, TimeUnit.SECONDS));
+
+            // The same pooled connection must come back instead of a new one
+            Channel again = poolManager.acquire().get(10, TimeUnit.SECONDS);
+            assertSame("Failed tunnel must return the same pooled connection", pooled, again);
+            assertTrue("Returned connection must stay active", again.isActive());
+            assertNull("Tunnel handlers must be removed", again.pipeline().get(WsClientHandler.class));
+            assertTrue("The control codec must be the last handler",
+                    again.pipeline().lastContext().handler() instanceof WsProxyControlCodec);
+            assertEquals("Failure must be reported once", 1, failedCount.get());
+            poolManager.release(again);
+            localChannel.close();
+        } finally {
+            local.stop();
+            server.close();
+        }
+    }
+
+    @Test
+    public void testDuplicateFailureFinishesOnce() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        WebSocketListener duplicateFailureListener = new WebSocketListener() {
+            @Override
+            public void onOpen(@NotNull WebSocket webSocket, @NotNull Response response) {
+            }
+
+            @Override
+            public void onMessage(@NotNull WebSocket webSocket, @NotNull String text) {
+                // A duplicate failure must not release the same connection twice
+                webSocket.send("{\"type\":\"response\",\"action\":\"failure\"}");
+                webSocket.send("{\"type\":\"response\",\"action\":\"failure\"}");
+            }
+        };
+        server.enqueue(new MockResponse()
+                .withWebSocketUpgrade(duplicateFailureListener)
+                .setHeader("Sec-WebSocket-Protocol", "com.rex.websocket.protocol.proxy2"));
+
+        WslLocal.Configuration config = new WslLocal.Configuration();
+        config.bindAddress = "127.0.0.1";
+        config.bindPort = 0;
+        config.proxyUri = new URI("ws://127.0.0.1:" + server.getPort() + "/");
+        config.poolMaxConnections = 1;
+        WslLocal local = new WslLocal().config(config).start();
+
+        try {
+            Channel pooled = poolManager.acquire().get(10, TimeUnit.SECONDS);
+            poolManager.release(pooled);
+
+            EmbeddedChannel localChannel = new EmbeddedChannel(new ChannelInboundHandlerAdapter());
+            AtomicInteger failedCount = new AtomicInteger();
+            CountDownLatch failed = new CountDownLatch(1);
+            PooledWebSocketConnector.connect("127.0.0.1", 1, localChannel.pipeline().firstContext(),
+                    failureFactory(failedCount, failed));
+
+            // Acquiring again synchronizes with the release of the failed tunnel
+            Channel again = poolManager.acquire().get(10, TimeUnit.SECONDS);
+            assertSame("Duplicate failure must release the connection exactly once", pooled, again);
+            assertEquals("Duplicate failure must be reported once", 1, failedCount.get());
+            poolManager.release(again);
+            localChannel.close();
+        } finally {
+            local.stop();
+            server.close();
+        }
+    }
+
+    private Supplier<SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>> failureFactory(
+            final AtomicInteger failedCount, final CountDownLatch failed) {
+        return () -> new SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>() {
+            @Override
+            protected void eventReceived(ChannelHandlerContext ctx, WslLocal.RemoteStateEvent evt) {
+                if (evt == WslLocal.RemoteStateEvent.REMOTE_FAILED) {
+                    failedCount.incrementAndGet();
+                    failed.countDown();
+                }
+            }
+        };
+    }
+
+    private int closedPort() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
         }
     }
 
@@ -221,6 +353,33 @@ public class ConnectionPoolIntegrationTest {
         } finally {
             local.stop();
             server.close();
+        }
+    }
+
+    private void socksExpectFailure(int proxyPort, String host, int targetPort) throws Exception {
+        Socket client = new Socket();
+        try {
+            client.connect(new InetSocketAddress("127.0.0.1", proxyPort), 3000);
+            client.setSoTimeout(5000);
+            DataOutputStream out = new DataOutputStream(client.getOutputStream());
+            DataInputStream in = new DataInputStream(client.getInputStream());
+
+            out.write(new byte[] { 0x05, 0x01, 0x00 });
+            assertEquals(0x05, in.readUnsignedByte());
+            assertEquals(0x00, in.readUnsignedByte());
+
+            out.writeByte(0x05);
+            out.writeByte(0x01);
+            out.writeByte(0x00);
+            out.writeByte(0x01);
+            out.write(InetAddress.getByName(host).getAddress());
+            out.writeShort(targetPort);
+
+            byte[] response = new byte[10];
+            in.readFully(response);
+            assertEquals("SOCKS must report FAILURE for an unreachable target", 0x01, response[1]);
+        } finally {
+            client.close();
         }
     }
 
