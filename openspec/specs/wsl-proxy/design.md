@@ -260,8 +260,7 @@ WslLocal 入站
 | ID | 级别 | 问题 | 证据 | 影响 |
 |---|---|---|---|---|
 | G1 | P0 | 目标正常关闭不通知客户端 | [onTargetClosed](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L242-L257) | 依赖 EOF 的协议在客户端挂起；HTTP 入站无 idle 时可能永久等待 |
-| G2 | P0 | 等待 `hello`/`authorized` 的计时为默认 10 秒常量，尚不可配置 | [WsChannelAuthenticator.scheduleTimeout](/src/main/java/com/rex/proxy/websocket/WsChannelAuthenticator.java#L147-L161) | 超时已能快速失败；`handshakeTimeoutSeconds` 配置由 `fix-ws-liveness` 引入 |
-| G3 | P0 | 迟到的 connect failure 不校验 generation | [failure 分支](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L141-L155) | 同一 WS 上旧请求失败会关闭仍有活跃目标的新隧道 |
+| G2 | P2 | 等待 `hello`/`authorized` 的计时为固定 10 秒常量，有意不提供配置 | [WsChannelAuthenticator.scheduleTimeout](/src/main/java/com/rex/proxy/websocket/WsChannelAuthenticator.java#L147-L161) | 超时已能快速失败；需要调整时修改常量并发布新版本 |
 | G4 | P0 | `wss` 未配置 `proxyCertVerify` 时 `Boolean` 拆箱 NPE | [PooledWsClientInitializer](/src/main/java/com/rex/proxy/websocket/PooledWsClientInitializer.java#L48-L59) | 使用可信证书但不写该配置的用户无法建链 |
 | G5 | P1 | 目标空闲 900 秒硬编码，且静默关闭合法长连接 | [TARGET_IDLE_SECONDS](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L42) | SSH/IMAP 等空闲长连接被关闭且客户端无通知 |
 | G6 | P1 | 数据面无 tunnel id/无 drain，复用串流只能尽力避免 | [RawToWs](/src/main/java/com/rex/proxy/websocket/WsProxyRawToWs.java#L28-L38)、[design 历史结论](/openspec/changes/archive/2026-12-05-fix-ws-pool-handler-lifecycle/design.md#L131) | 旧隧道最后若干帧可能写入新隧道 |

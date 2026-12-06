@@ -277,7 +277,7 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 #### Scenario: 授权超时
 
-- **WHEN** 新建连接在 `handshakeTimeoutSeconds` 内没有完成 hello/授权流程
+- **WHEN** 新建连接在固定 10 秒内没有完成 hello/授权流程
 - **THEN** ready promise 失败，`acquire` 失败并关闭该连接
 
 #### Scenario: 复用连接
@@ -330,6 +330,12 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 - **WHEN** 连接 proxy、获取池化连接或等待服务端建链响应
 - **THEN** TCP 连接 proxy 的超时为 15000ms，池 acquire 超时为 10000ms，`connect` 响应超时为 10000ms
 - **AND** 目标 TCP 连接超时为 15000ms
+
+#### Scenario: 迟到的建链失败
+
+- **WHEN** 某个 `connect` 的失败回调到达时，该连接已被新的 `connect` 或 `disconnect` 取代
+- **THEN** 服务端忽略该失败，不关闭 WebSocket、不影响当前目标连接
+- **AND** 只有 generation 与当前一致的失败才回复 `failure` 并关闭 WebSocket
 
 #### Scenario: 空闲相关超时
 

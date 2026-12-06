@@ -145,12 +145,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                         if (!future.isSuccess()) {
                             sLogger.debug("proxy connect {}:{} failure - {}", msg.address, msg.port,
                                     future.cause() == null ? "null" : future.cause().toString());
-                            if (ctx.channel().isActive()) {
-                                ControlMessage resp = new ControlMessage();
-                                resp.type = "response";
-                                resp.action = "failure";
-                                ctx.writeAndFlush(resp).addListener(ChannelFutureListener.CLOSE);
-                            }
+                            handleConnectFailure(ctx, gen, msg.address, msg.port);
                             return;
                         }
 
@@ -176,6 +171,23 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                         });
                     }
                 });
+    }
+
+    /**
+     * Report a failed target connect only when it still belongs to the current generation.
+     * A late failure from a replaced connect must not close the WebSocket of a newer tunnel.
+     */
+    void handleConnectFailure(ChannelHandlerContext ctx, int gen, String address, int port) {
+        if (generation(ctx).get() != gen) {
+            sLogger.debug("ignore late connect failure {}:{} gen={}", address, port, gen);
+            return;
+        }
+        if (ctx.channel().isActive()) {
+            ControlMessage resp = new ControlMessage();
+            resp.type = "response";
+            resp.action = "failure";
+            ctx.writeAndFlush(resp).addListener(ChannelFutureListener.CLOSE);
+        }
     }
 
     @Override

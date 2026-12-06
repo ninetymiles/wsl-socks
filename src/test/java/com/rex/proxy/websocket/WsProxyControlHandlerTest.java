@@ -17,6 +17,8 @@ import org.junit.Test;
 
 import io.netty.channel.Channel;
 
+import java.io.IOException;
+import java.net.ServerSocket;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
@@ -134,6 +136,23 @@ public class WsProxyControlHandlerTest {
         }
     }
 
+    @Test
+    public void testConnectFailureRepliesFailureAndClosesWebSocket() throws Exception {
+        Client client = connect();
+        client.send(connectMessage("127.0.0.1", closedPort()));
+
+        ControlMessage response = client.awaitResponse();
+        assertEquals("response", response.type);
+        assertEquals("failure", response.action);
+        assertTrue("WebSocket should be closed after connect failure", client.closed.await(5, TimeUnit.SECONDS));
+    }
+
+    private int closedPort() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        }
+    }
+
     private ControlMessage connectMessage(String address, int port) {
         ControlMessage msg = new ControlMessage();
         msg.type = "request";
@@ -196,6 +215,7 @@ public class WsProxyControlHandlerTest {
         final BlockingQueue<ControlMessage> responses = new LinkedBlockingQueue<>();
         final BlockingQueue<ByteString> binaries = new LinkedBlockingQueue<>();
         final CountDownLatch open = new CountDownLatch(1);
+        final CountDownLatch closed = new CountDownLatch(1);
         WebSocket webSocket;
 
         @Override
@@ -215,6 +235,22 @@ public class WsProxyControlHandlerTest {
         @Override
         public void onMessage(@NotNull WebSocket webSocket, @NotNull ByteString bytes) {
             binaries.add(bytes);
+        }
+
+        @Override
+        public void onClosing(@NotNull WebSocket webSocket, int code, String reason) {
+            webSocket.close(1000, null);
+            closed.countDown();
+        }
+
+        @Override
+        public void onClosed(@NotNull WebSocket webSocket, int code, String reason) {
+            closed.countDown();
+        }
+
+        @Override
+        public void onFailure(@NotNull WebSocket webSocket, @NotNull Throwable t, Response response) {
+            closed.countDown();
         }
 
         void send(ControlMessage msg) {
