@@ -8,15 +8,22 @@ import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.group.ChannelGroup;
+import io.netty.channel.group.DefaultChannelGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.util.concurrent.EventExecutor;
+import io.netty.util.concurrent.Future;
+import io.netty.util.concurrent.GlobalEventExecutor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Socks server
@@ -25,10 +32,12 @@ public class WslLocal {
 
     private static final Logger sLogger = LoggerFactory.getLogger(WslLocal.class);
 
-    private final EventLoopGroup mBossGroup = new NioEventLoopGroup(1);
-    private final EventLoopGroup mWorkerGroup = new NioEventLoopGroup(); // Default use Runtime.getRuntime().availableProcessors() * 2
+    private EventLoopGroup mBossGroup;
+    private EventLoopGroup mWorkerGroup; // Default use Runtime.getRuntime().availableProcessors() * 2
+    private ChannelGroup mChildGroup;
 
     private ChannelFuture mChannelFuture;
+    private final AtomicBoolean mRunning = new AtomicBoolean();
 
     // Used for vpn support, protect form loop route to tun interface
     public interface SocketCallback {
@@ -125,7 +134,14 @@ public class WslLocal {
                 return this;
             }
             sLogger.trace("scheme:{} host:{} port:{}", scheme, host, port);
+        }
 
+        // Recreate the event loops and the child registry on every start, a stop
+        // shuts the previous ones down and clears the fields.
+        ensureGroups();
+        mChildGroup = new DefaultChannelGroup("wsl-local", GlobalEventExecutor.INSTANCE);
+
+        if (mConfig.proxyUri != null) {
             // The pool is owned by the local proxy lifecycle and uses its worker group
             WebSocketChannelPoolManager.getInstance().init(mConfig, mWorkerGroup);
         }
@@ -133,10 +149,10 @@ public class WslLocal {
         ChannelInitializer<SocketChannel> childHandler;
         if ("http".equalsIgnoreCase(mConfig.bindProtocol)) {
             sLogger.info("Bind HTTP proxy");
-            childHandler = new HttpServerInitializer(mConfig);
+            childHandler = new HttpServerInitializer(mConfig, mChildGroup);
         } else {
             sLogger.info("Bind SOCKS proxy");
-            childHandler = new SocksServerInitializer(mConfig);
+            childHandler = new SocksServerInitializer(mConfig, mChildGroup);
         }
         ServerBootstrap bootstrap = new ServerBootstrap()
                 .group(mBossGroup, mWorkerGroup)
@@ -149,6 +165,7 @@ public class WslLocal {
                 .bind(new InetSocketAddress(mConfig.bindAddress, mConfig.bindPort))
                 .syncUninterruptibly();
         sLogger.info("Bind address:{}", mChannelFuture.channel().localAddress());
+        mRunning.set(true);
 
         return this;
     }
@@ -158,16 +175,72 @@ public class WslLocal {
      */
     synchronized public WslLocal stop() {
         sLogger.info("stop");
-        WebSocketChannelPoolManager.getInstance().shutdown();
-        if (mChannelFuture == null) {
+        if (!mRunning.compareAndSet(true, false)) {
             sLogger.warn("not started");
             return this;
         }
-        mChannelFuture.channel()
-                .close()
-                .syncUninterruptibly();
+
+        final ChannelFuture listener = mChannelFuture;
+        final EventLoopGroup boss = mBossGroup;
+        final EventLoopGroup worker = mWorkerGroup;
         mChannelFuture = null;
+        mBossGroup = null;
+        mWorkerGroup = null;
+
+        // The pool is a JVM-wide singleton, so stopping one local instance also
+        // closes it for every local instance in this JVM (see design known gap G8).
+        WebSocketChannelPoolManager.getInstance().shutdown();
+
+        // Stop accepting first, then drop the accepted and outbound connections.
+        // Target and pooled WebSocket channels belong to the worker group and are
+        // released by its shutdown below.
+        if (listener != null) {
+            listener.channel().close().syncUninterruptibly();
+        }
+        if (mChildGroup != null) {
+            mChildGroup.close().awaitUninterruptibly();
+        }
+        shutdownGroup(boss);
+        shutdownGroup(worker);
         return this;
+    }
+
+    private void ensureGroups() {
+        if (mBossGroup == null) {
+            mBossGroup = new NioEventLoopGroup(1);
+        }
+        if (mWorkerGroup == null) {
+            mWorkerGroup = new NioEventLoopGroup();
+        }
+    }
+
+    /**
+     * Shut a group down without deadlocking when called from its own event loop.
+     */
+    private static void shutdownGroup(EventLoopGroup group) {
+        if (group == null) {
+            return;
+        }
+        Future<?> future = group.shutdownGracefully(0, 5, TimeUnit.SECONDS);
+        if (!inEventLoop(group)) {
+            future.awaitUninterruptibly();
+        }
+    }
+
+    private static boolean inEventLoop(EventLoopGroup group) {
+        for (EventExecutor executor : group) {
+            if (executor.inEventLoop()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Visible for tests: the accepted child channels of the running listener.
+     */
+    ChannelGroup childChannels() {
+        return mChildGroup;
     }
 
     public int port() {

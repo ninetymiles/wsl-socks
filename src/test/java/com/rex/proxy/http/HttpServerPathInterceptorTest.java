@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.rex.proxy.WslLocal;
 import com.rex.proxy.utils.EchoServer;
 import com.rex.proxy.websocket.WebSocketChannelPoolManager;
+import com.rex.proxy.websocket.WsProxyProtocol;
 import com.rex.proxy.websocket.control.ControlMessage;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -114,6 +115,40 @@ public class HttpServerPathInterceptorTest {
     }
 
     @Test
+    public void testAuthorizationFailureDoesNotConnect() throws Exception {
+        EchoServer.ChildListener listener = mock(EchoServer.ChildListener.class);
+        EchoServer echo = new EchoServer();
+        echo.setChildListener(listener);
+        echo.start();
+
+        WslLocal.Configuration config = new WslLocal.Configuration();
+        config.authUser = "account";
+        config.authPassword = "password";
+        EventLoopGroup group = new NioEventLoopGroup();
+        EmbeddedChannel channel = new EmbeddedChannel();
+        try {
+            channel.pipeline()
+                    .addLast(new HttpServerPathInterceptor(config).group(group));
+
+            FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.CONNECT,
+                    "127.0.0.1:" + echo.port());
+            request.headers().set(HttpHeaderNames.PROXY_AUTHORIZATION, "Basic invalid");
+            channel.writeInbound(request);
+
+            assertEquals(0, request.refCnt());
+            FullHttpResponse response = channel.readOutbound();
+            assertEquals(407, response.status().code());
+
+            // A rejected request must not open a target connection
+            verify(listener, after(500).never()).onOpen(any());
+        } finally {
+            channel.close();
+            group.shutdownGracefully();
+            echo.stop();
+        }
+    }
+
+    @Test
     public void testConnectFailureUsesCapturedValues() throws Exception {
         int closedPort;
         try (ServerSocket socket = new ServerSocket(0)) {
@@ -157,7 +192,7 @@ public class HttpServerPathInterceptorTest {
         MockWebServer server = new MockWebServer();
         server.enqueue(new MockResponse()
                 .withWebSocketUpgrade(listener)
-                .setHeader("Sec-WebSocket-Protocol", "com.rex.websocket.protocol.proxy2")); // TODO: Share the const sub protocol between wsclient and wsserver
+                .setHeader("Sec-WebSocket-Protocol", WsProxyProtocol.SUB_PROTOCOL));
         server.start();
         sLogger.trace("MockServer: {}", server.url("/"));
 

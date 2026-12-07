@@ -32,8 +32,6 @@ public class PooledWsClientInitializer extends ChannelInitializer<SocketChannel>
 
     private static final Logger sLogger = LoggerFactory.getLogger(PooledWsClientInitializer.class);
 
-    private static final String WS_SUBPROTOCOL = "com.rex.websocket.protocol.proxy2";
-
     // Completed once the WebSocket handshake finished, the pool waits it before handing out a channel
     static final AttributeKey<Promise<Channel>> ATTR_READY = AttributeKey.valueOf("ws.ready");
 
@@ -78,8 +76,9 @@ public class PooledWsClientInitializer extends ChannelInitializer<SocketChannel>
 
         ch.pipeline()
                 .addLast(new HttpClientCodec())
-                .addLast(new HttpObjectAggregator(1 << 16)) // 65536
-                .addLast(new WebSocketClientProtocolHandler(mConfig.proxyUri, WebSocketVersion.V13, WS_SUBPROTOCOL, false, null, 65535))
+                .addLast(new HttpObjectAggregator(WsProxyProtocol.MAX_HTTP_CONTENT_LENGTH))
+                .addLast(new WebSocketClientProtocolHandler(mConfig.proxyUri, WebSocketVersion.V13,
+                        WsProxyProtocol.SUB_PROTOCOL, false, null, WsProxyProtocol.MAX_FRAME_PAYLOAD))
                 .addLast(new HandshakeCompleteHandler());
 
         sLogger.trace("Pooled channel pipeline initialized: {}", ch.pipeline().names());

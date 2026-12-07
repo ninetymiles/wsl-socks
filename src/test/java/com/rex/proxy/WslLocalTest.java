@@ -2,6 +2,7 @@ package com.rex.proxy;
 
 import com.google.gson.Gson;
 import com.rex.proxy.utils.EchoServer;
+import com.rex.proxy.websocket.WsProxyProtocol;
 import com.rex.proxy.websocket.control.ControlMessage;
 import io.netty.handler.codec.socksx.v5.Socks5AddressType;
 import okhttp3.*;
@@ -105,7 +106,7 @@ public class WslLocalTest {
         MockWebServer server = new MockWebServer();
         server.enqueue(new MockResponse()
                 .withWebSocketUpgrade(listener)
-                .setHeader("Sec-WebSocket-Protocol", "com.rex.websocket.protocol.proxy2")); // TODO: Share the const sub protocol between wsclient and wsserver
+                .setHeader("Sec-WebSocket-Protocol", WsProxyProtocol.SUB_PROTOCOL));
         server.start();
         HttpUrl url = server.url("/");
         sLogger.trace("Mock server: {}", url);
@@ -520,6 +521,32 @@ public class WslLocalTest {
         client.close();
         reverse.close();
         proxy.stop();
+    }
+
+    @Test
+    public void testStopClosesEstablishedSession() throws Exception {
+        WslLocal proxy = new WslLocal()
+                .config(new WslLocal.Configuration(0))
+                .start();
+
+        Socket client = new Socket();
+        client.setSoTimeout(5000);
+        client.connect(new InetSocketAddress("127.0.0.1", proxy.port()));
+        DataOutputStream output = new DataOutputStream(client.getOutputStream());
+        DataInputStream input = new DataInputStream(client.getInputStream());
+
+        // Complete the SOCKS5 greeting so the session is fully established
+        output.write(new byte[] { 0x05, 0x01, 0x00 });
+        assertEquals(0x05, input.readUnsignedByte());
+        assertEquals(0x00, input.readUnsignedByte());
+
+        proxy.stop();
+        assertEquals("Client should see EOF after stop", -1, input.read());
+        assertTrue("Child channel group should be empty after stop", proxy.childChannels().isEmpty());
+
+        // Repeating stop must be idempotent
+        proxy.stop();
+        client.close();
     }
 
     @Test

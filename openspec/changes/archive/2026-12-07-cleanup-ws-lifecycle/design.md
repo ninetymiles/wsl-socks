@@ -2,7 +2,7 @@
 
 ## Context
 
-`WslLocal` / `WslServer` 在构造时创建 boss/worker 两个 `NioEventLoopGroup`，`stop()` 只关闭监听 channel。已接入的 child channel 与 group 线程不释放；测试中反复 start/stop 会累积线程。`echo` 仍保留在生产控制 handler；常量与死代码散落。
+`WslLocal` / `WslServer` 在构造时创建 boss/worker 两个 `NioEventLoopGroup`，`stop()` 只关闭监听 channel。已接入的 child channel 与 group 线程不释放；测试中反复 start/stop 会累积线程。`echo` 仍保留在生产控制 handler；常量与死代码散落。HTTP 入站的 `request.retain()` 泄漏已由 `fix-http-request-refcount-leak` 归档修复，本变更只保留 G20 的 407 后 `return`。
 
 ## Goals / Non-Goals
 
@@ -39,7 +39,13 @@
 
 ### D4. HTTP 认证失败立即返回
 
-`HttpServerPathInterceptor` 在写 407 后 `return`，不再执行后续的目标解析与 Bootstrap；确保不产生目标连接与未释放的 retained request。
+`HttpServerPathInterceptor` 在写 407 后 `return`，不再执行后续的目标解析与 Bootstrap；确保不产生目标连接。请求 refCnt 泄漏已由 `fix-http-request-refcount-leak` 修复，本变更不重复处理。
+
+### D5. 与 `enforce-ws-tunnel-isolation` 的关系
+
+- 无逻辑依赖：本变更改 stop/restart、`echo`、常量与 G20；`enforce` 改数据面复用顺序。
+- 共享 `WsProxyControlHandler`：本变更删 `echo`/替换常量，`enforce` 改 `closeTarget`/`handleConnect`；建议 `enforce` 先落，或串行提交，避免同一文件并行冲突。
+- `stop()` 会关闭目标/WS 与 EventLoopGroup；stop/restart 测试需覆盖“有活动隧道/在途清理 future”的场景，避免 `handleConnect` 等待链在 shutdown 时卡住。
 
 ## Risks / Trade-offs
 

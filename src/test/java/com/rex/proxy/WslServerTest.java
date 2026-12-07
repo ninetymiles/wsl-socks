@@ -7,12 +7,10 @@ import com.rex.proxy.utils.X509TrustAllManager;
 import com.rex.proxy.websocket.control.ControlAuthBuilder;
 import com.rex.proxy.websocket.control.ControlMessage;
 import okhttp3.*;
-import okhttp3.logging.HttpLoggingInterceptor;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okio.ByteString;
 import org.jetbrains.annotations.NotNull;
-import org.junit.Ignore;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.Logger;
@@ -57,6 +55,25 @@ public class WslServerTest {
                 .openConnection();
         assertEquals(400, conn.getResponseCode());
         assertEquals("Bad Request", conn.getResponseMessage());
+
+        // An accepted WebSocket is tracked as a child and must be closed on stop
+        CountDownLatch opened = new CountDownLatch(1);
+        new OkHttpClient.Builder()
+                .build()
+                .newWebSocket(new Request.Builder().url("ws://127.0.0.1:" + port + "/").build(),
+                        new WebSocketListener() {
+                            @Override
+                            public void onOpen(@NotNull WebSocket webSocket, @NotNull Response response) {
+                                opened.countDown();
+                            }
+                        });
+        assertTrue("WebSocket should be established", opened.await(5, TimeUnit.SECONDS));
+        assertEquals("Active WebSocket should be tracked as a child", 1, server.childChannels().size());
+
+        server.stop();
+        assertTrue("Child channel group should be empty after stop", server.childChannels().isEmpty());
+
+        // Repeating stop must be idempotent
         server.stop();
 
         // After server stopped, connection should be refused and throw IOException
@@ -214,23 +231,12 @@ public class WslServerTest {
         ArgumentCaptor<Response> response = ArgumentCaptor.forClass(Response.class);
         verify(listener, timeout(Duration.ofSeconds(1).toMillis())).onOpen(eq(ws), response.capture());
 
-
-        ControlMessage msg = new ControlMessage();
-        msg.type = "request";
-        msg.action = "echo";
-        ws.send(gson.toJson(msg));
-
+        // The handler greets the client with a hello message once the tunnel is usable
         ArgumentCaptor<String> respTextMsg = ArgumentCaptor.forClass(String.class);
-        verify(listener, timeout(Duration.ofSeconds(1).toMillis()).times(2)).onMessage(eq(ws), respTextMsg.capture());
+        verify(listener, timeout(Duration.ofSeconds(1).toMillis())).onMessage(eq(ws), respTextMsg.capture());
 
-        assertEquals(2, respTextMsg.getAllValues().size());
-
-        msg = gson.fromJson(respTextMsg.getAllValues().get(0), ControlMessage.class);
+        ControlMessage msg = gson.fromJson(respTextMsg.getValue(), ControlMessage.class);
         assertEquals("hello", msg.type);
-
-        msg = gson.fromJson(respTextMsg.getAllValues().get(1), ControlMessage.class);
-        assertEquals("response", msg.type);
-        assertEquals("echo", msg.action);
 
         server.stop();
     }
@@ -308,56 +314,13 @@ public class WslServerTest {
         ArgumentCaptor<Response> response = ArgumentCaptor.forClass(Response.class);
         verify(listener, timeout(Duration.ofSeconds(1).toMillis())).onOpen(eq(ws), response.capture());
 
-
-        ControlMessage msg = new ControlMessage();
-        msg.type = "request";
-        msg.action = "echo";
-        ws.send(gson.toJson(msg));
-
+        // Only the hello greeting proves the secured tunnel is usable
         ArgumentCaptor<String> respTextMsg = ArgumentCaptor.forClass(String.class);
-        verify(listener, timeout(Duration.ofSeconds(1).toMillis()).times(2)).onMessage(eq(ws), respTextMsg.capture());
-        msg = gson.fromJson(respTextMsg.getValue(), ControlMessage.class);
-        assertEquals("response", msg.type);
-        assertEquals("echo", msg.action);
+        verify(listener, timeout(Duration.ofSeconds(1).toMillis())).onMessage(eq(ws), respTextMsg.capture());
+        ControlMessage msg = gson.fromJson(respTextMsg.getValue(), ControlMessage.class);
+        assertEquals("hello", msg.type);
 
         server.stop();
-    }
-
-    @Ignore("Use real FQDN")
-    @Test
-    public void testRealWebsocket() throws Exception {
-        Gson gson = new Gson();
-        String address = "wss://localhost:443/";
-
-        // Allow connect by IP address directly
-        X509TrustManager trustManager = new X509TrustAllManager();
-        SSLContext sslContext = SSLContext.getInstance("TLS");
-        sslContext.init(null, new TrustManager[] { trustManager }, null);
-
-        WebSocketListener listener = mock(WebSocketListener.class);
-        OkHttpClient client = new OkHttpClient.Builder()
-                .sslSocketFactory(sslContext.getSocketFactory(), trustManager)
-                .hostnameVerifier(new AllowAllHostnameVerifier())
-                .addNetworkInterceptor(new HttpLoggingInterceptor(sLogger::debug)
-                        .setLevel(HttpLoggingInterceptor.Level.BODY))
-                .build();
-        Request request = new Request.Builder()
-                .url(address)
-                .build();
-        WebSocket ws = client.newWebSocket(request, listener);
-
-        verify(listener, timeout(Duration.ofSeconds(5).toMillis())).onOpen(eq(ws), any(Response.class));
-
-        ControlMessage msg = new ControlMessage();
-        msg.type = "request";
-        msg.action = "echo";
-        ws.send(gson.toJson(msg));
-
-        ArgumentCaptor<String> respTextMsg = ArgumentCaptor.forClass(String.class);
-        verify(listener, timeout(Duration.ofSeconds(5).toMillis()).times(2)).onMessage(eq(ws), respTextMsg.capture());
-        msg = gson.fromJson(respTextMsg.getValue(), ControlMessage.class);
-        assertEquals("response", msg.type);
-        assertEquals("echo", msg.action);
     }
 
     @Test

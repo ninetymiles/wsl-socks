@@ -277,12 +277,12 @@ WslLocal 入站
 | G12 | P1 | 默认 `0.0.0.0` 且 auth 可选 | [WslServer.Configuration](/src/main/java/com/rex/proxy/WslServer.java#L39-L48) | 默认暴露开放代理 |
 | G13 | P1 | 无背压 | [RawToWs](/src/main/java/com/rex/proxy/websocket/WsProxyRawToWs.java#L35)、[WsToRaw](/src/main/java/com/rex/proxy/websocket/WsProxyWsToRaw.java#L29) | 计划由 `add-ws-flow-control` 用标准 `autoRead` 背压解决；WS 控制消息可能延迟 |
 | G14 | P1 | 已解决：目标失败只结束本次隧道，保留 WebSocket 与授权并归还池；`reject` 仍关闭 | [handleConnectFailure](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L183-L199)、[onConnectFailed](/src/main/java/com/rex/proxy/websocket/PooledWebSocketConnector.java#L189-L206) | 由 `keep-ws-on-connect-failure` 落地 |
-| G15 | P1 | `start/stop` 不关闭现有连接与 EventLoopGroup | [WslLocal.stop](/src/main/java/com/rex/proxy/WslLocal.java#L159-L171)、[WslServer.stop](/src/main/java/com/rex/proxy/WslServer.java#L180-L198) | 内嵌/测试场景线程与连接泄漏 |
-| G16 | P2 | `echo` 在生产 handler 中且不鉴权 | [L68-L70](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L68-L70) | 测试协议进入生产面 |
+| G15 | P1 | 已解决：`stop` 关闭监听、child、目标/WS 连接并优雅关闭 EventLoopGroup；重复 stop 幂等，stop 后可重启 | [WslLocal.stop](/src/main/java/com/rex/proxy/WslLocal.java#L176-L204)、[WslServer.stop](/src/main/java/com/rex/proxy/WslServer.java#L195-L223) | 由 `cleanup-ws-lifecycle` 落地 |
+| G16 | P2 | 已解决：生产控制 handler 仅保留授权、`connect`、`disconnect`，`echo` 已移除 | [WsProxyControlHandler](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L60-L78) | 由 `cleanup-ws-lifecycle` 落地 |
 | G17 | P2 | HMAC 使用平台默认字符集；token 比较非恒定时间；nonce 用 `java.util.Random` | [ControlAuthBuilder](/src/main/java/com/rex/proxy/websocket/control/ControlAuthBuilder.java#L64-L70)、[nonce](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L187-L188) | 跨平台 token 不一致；安全强度弱 |
 | G18 | P2 | 敏感信息可能进日志 | [toString](/src/main/java/com/rex/proxy/WslServer.java#L68-L83)、[constructor trace](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L48) | `proxyUid`/`sslKeyPassword` 在 TRACE 泄漏 |
-| G19 | P2 | 重复常量、魔法数与死代码 | `WS_SUBPROTOCOL` 两处、65535/65536 三处、`WslConfig`/`Wsl.Configuration`/`WslLocal.mHttpChannelFuture` | 维护成本与误配 |
-| G20 | P2 | 本地 HTTP 认证失败后仍继续建目标 | [HttpServerPathInterceptor](/src/main/java/com/rex/proxy/http/HttpServerPathInterceptor.java#L73-L88) | 已返回 407 仍消耗目标连接 |
+| G19 | P2 | 已解决：常量统一到 `WsProxyProtocol`，删除 `WslConfig`、`Wsl.Configuration`/`Wsl.mConfig`（`WslLocal.mHttpChannelFuture` 已不存在） | [WsProxyProtocol](/src/main/java/com/rex/proxy/websocket/WsProxyProtocol.java) | 由 `cleanup-ws-lifecycle` 落地 |
+| G20 | P2 | 已解决：本地 HTTP 认证失败写 407 后立即返回，不再建立目标连接 | [HttpServerPathInterceptor](/src/main/java/com/rex/proxy/http/HttpServerPathInterceptor.java#L77-L88) | 由 `cleanup-ws-lifecycle` 落地 |
 
 ## Test Coverage
 
@@ -290,7 +290,7 @@ WslLocal 入站
 
 | 协议面 | 覆盖 | 缺口 |
 |---|---|---|
-| WS 握手 / echo / wss | `WslServerTest.testWebsocket`、`testSecuredWebsocket` | 子协议缺失、握手失败 |
+| WS 握手 / wss | `WslServerTest.testWebsocket`、`testSecuredWebsocket` | 子协议缺失、握手失败 |
 | 路径过滤 | `WslServerTest.testConfigPath` | 前缀误匹配 |
 | TLS | `WslServerTest.testSSL*`、`WslLocalTest.testWssProxyIgnoreCert` | verify=true 失败、`proxyCertVerify` 省略 |
 | hello / 逐请求 token | `WsProxyControlHandlerAuthTest`、`WslServerTest.testProxyAuthReject/Success` | 客户端鉴权端到端、错误 token |
@@ -312,7 +312,7 @@ WslLocal 入站
 1. **隧道语义**：目标关闭/EOF 通知、tunnel id 或 drain 屏障、failure 是否保留 WS。
 2. **超时与存活**：hello/authorized 超时、目标 idle 可配、连接池/服务端 idle 的协调。
 3. **安全与握手**：`proxyCertVerify` 默认值与 fail-fast、子协议强制、默认监听/auth 策略、SecureRandom/恒定时间比较/UTF-8。
-4. **池与生命周期**：池实例化、并发可见性、归还准入、stop 关闭连接与 event loop。
+4. **池与生命周期**：池实例化、并发可见性、归还准入。
 5. **数据面**：背压、帧上限统一、空 buffer。
 6. **可观测与代码质量**：日志脱敏、正常关闭不告警、`ControlMessage` 校验/toString、删除测试专用 `echo` 与死代码。
 7. **测试**：协议契约测试、关闭矩阵、超时与并发、去除网络依赖与固定端口。

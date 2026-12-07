@@ -22,7 +22,7 @@
 ## 4. 文档与验证
 
 - [ ] 4.1 更新 `openspec/specs/wsl-proxy/design.md`：关闭矩阵补充“旧目标清理完成前不 success”，G6 标记为已解决
-- [ ] 4.2 与 `add-ws-target-closed-event` 协调 spec delta：先归档 G1，或合并两个变更，避免“数据面转发”重复修改冲突
+- [ ] 4.2 G1/G14 已归档；实现前以当前 live spec 与 `WsProxyControlHandler` 为基线，确认“数据面转发”delta 不覆盖 `closed`/`failure` 分支
 - [ ] 4.3 运行 `./gradlew test` 与 `openspec validate --all --strict` 通过
 
 ## Workflow follow-up

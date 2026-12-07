@@ -103,7 +103,7 @@ public class ConnectionPoolIntegrationTest {
         };
         server.enqueue(new MockResponse()
                 .withWebSocketUpgrade(failureListener)
-                .setHeader("Sec-WebSocket-Protocol", "com.rex.websocket.protocol.proxy2"));
+                .setHeader("Sec-WebSocket-Protocol", WsProxyProtocol.SUB_PROTOCOL));
 
         WslLocal.Configuration config = new WslLocal.Configuration();
         config.bindAddress = "127.0.0.1";
@@ -158,7 +158,7 @@ public class ConnectionPoolIntegrationTest {
         };
         server.enqueue(new MockResponse()
                 .withWebSocketUpgrade(duplicateFailureListener)
-                .setHeader("Sec-WebSocket-Protocol", "com.rex.websocket.protocol.proxy2"));
+                .setHeader("Sec-WebSocket-Protocol", WsProxyProtocol.SUB_PROTOCOL));
 
         WslLocal.Configuration config = new WslLocal.Configuration();
         config.bindAddress = "127.0.0.1";
@@ -317,10 +317,10 @@ public class ConnectionPoolIntegrationTest {
         };
         server.enqueue(new MockResponse()
                 .withWebSocketUpgrade(silentListener)
-                .setHeader("Sec-WebSocket-Protocol", "com.rex.websocket.protocol.proxy2"));
+                .setHeader("Sec-WebSocket-Protocol", WsProxyProtocol.SUB_PROTOCOL));
         server.enqueue(new MockResponse()
                 .withWebSocketUpgrade(successListener)
-                .setHeader("Sec-WebSocket-Protocol", "com.rex.websocket.protocol.proxy2"));
+                .setHeader("Sec-WebSocket-Protocol", WsProxyProtocol.SUB_PROTOCOL));
 
         WslLocal.Configuration config = new WslLocal.Configuration();
         config.bindAddress = "127.0.0.1";

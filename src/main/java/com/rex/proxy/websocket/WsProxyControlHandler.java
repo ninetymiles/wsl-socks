@@ -39,7 +39,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
     private static final AttributeKey<AtomicInteger> ATTR_GENERATION = AttributeKey.valueOf("ws.generation");
 
     // Close an orphan target connection that received no traffic for a long time
-    private static final int TARGET_IDLE_SECONDS = 900;
+    private static final int TARGET_IDLE_SECONDS = WsProxyProtocol.TARGET_IDLE_SECONDS;
 
     private final EventLoopGroup mWorkerGroup;
     private final WslServer.Configuration mConfig;
@@ -71,9 +71,6 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
         } else if ("request".equalsIgnoreCase(msg.type) && "disconnect".equalsIgnoreCase(msg.action)) {
             sLogger.debug("disconnect target of {}", ctx.channel().remoteAddress());
             closeTarget(ctx);
-        } else if ("request".equalsIgnoreCase(msg.type) && "echo".equalsIgnoreCase(msg.action)) {
-            msg.type = "response";
-            ctx.writeAndFlush(msg);
         } else {
             sLogger.warn("Not supported message:{}", msg);
         }

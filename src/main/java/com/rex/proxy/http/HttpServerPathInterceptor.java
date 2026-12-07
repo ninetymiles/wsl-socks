@@ -78,11 +78,13 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
                     sLogger.warn("Proxy Authentication Failed <{}:{}> from {}", addr, port, ctx.channel().remoteAddress());
                     ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), new HttpResponseStatus(407, "Proxy Authentication Failed")))
                             .addListener(ChannelFutureListener.CLOSE);
+                    return;
                 }
             } else {
                 sLogger.warn("Proxy Authentication Required <{}:{}> from {}", addr, port, ctx.channel().remoteAddress());
                 ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.PROXY_AUTHENTICATION_REQUIRED))
                         .addListener(ChannelFutureListener.CLOSE);
+                return;
             }
         }
 

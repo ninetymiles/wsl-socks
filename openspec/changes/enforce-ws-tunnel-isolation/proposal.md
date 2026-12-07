@@ -33,4 +33,4 @@
 - 规格：`openspec/specs/wsl-proxy/spec.md` 的“数据面转发 / 复用期间旧隧道串流”场景；`design.md` 的关闭矩阵与 G6。
 - 测试：新增旧目标最后数据不进入新隧道的端到端用例、服务端屏障顺序单元测试、客户端停写顺序测试。
 - 兼容性：不改变线上消息；旧客户端 + 新服务端天然不复用；新客户端 + 旧服务端仍属于“不支持复用”的组合，本变更不承诺。
-- 关联：本变更与 `add-ws-target-closed-event` 都修改 `WsProxyControlHandler` 的目标关闭路径和 `wsl-proxy` 的数据面关闭语义，建议先归档 G1 或在实现时合并这两处改动，避免 spec delta 冲突。
+- 关联：G1（`add-ws-target-closed-event`）与 G14（`keep-ws-on-connect-failure`）已归档；本变更基于当前 live spec 与 `WsProxyControlHandler` 的 `closed`/`failure`/generation 分支实现，只叠加复用屏障。与 `cleanup-ws-lifecycle` 无逻辑依赖，但共享 `WsProxyControlHandler`，建议本变更先落。

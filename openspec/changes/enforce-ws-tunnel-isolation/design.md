@@ -6,8 +6,9 @@
 
 关键现状：
 
-- 客户端 [onLocalClosed](/src/main/java/com/rex/proxy/websocket/PooledWebSocketConnector.java#L139-L165) 直接发送 `disconnect` 并归还连接。
-- 服务端 [closeTarget](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L217-L236) 把旧目标 handler 的移除调度到目标事件循环，但 [handleConnect](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L158-L176) 不等它完成。
+- 客户端 [onLocalClosed](/src/main/java/com/rex/proxy/websocket/PooledWebSocketConnector.java#L136-L162) 直接发送 `disconnect` 并归还连接。
+- 服务端 [closeTarget](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L237-L256) 把旧目标 handler 的移除调度到目标事件循环，但 [handleConnect](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L82-L181) 不等它完成。
+- G1（`closed`）与 G14（`failure` 保留 WS）已归档，当前 `WsProxyControlHandler` 已含 `closed`/`failure`/generation 分支；本变更只叠加复用屏障。
 
 ## Goals / Non-Goals
 
@@ -75,9 +76,15 @@
 
 - 目标正常关闭时，服务端发送 `closed`；客户端关闭本地，走同一条 `onLocalClosed` → 停写 → `disconnect` → release。
 - 此时服务端旧目标已关闭，清理 future 立即完成，屏障退化为无等待。
-- 本变更与 `add-ws-target-closed-event` 都修改 `WsProxyControlHandler` 的目标关闭路径和 `wsl-proxy` 的“数据面转发”要求；建议先归档 G1，再基于其结果合并本变更的 spec delta，或直接把两者合并为一个“关闭/隔离语义”变更。
+- G1 与 G14 已归档，`closed`/`failure`/generation 已在当前代码中；本变更只需在 `onTargetClosed`/`closeTarget`/`handleConnect` 现有路径上叠加屏障，不再需要与 G1 合并。
 
-### D6. 兼容性范围
+### D6. 与 `cleanup-ws-lifecycle` 的关系
+
+- 无逻辑依赖：本变更改数据面复用顺序；`cleanup` 改 stop/restart、`echo`、常量与 G20。
+- 共享 `WsProxyControlHandler`：本变更改 `closeTarget`/`handleConnect`，`cleanup` 删 `echo`/替换常量；避免并行修改同一文件。
+- `cleanup.stop()` 会关闭目标/WS 与 EventLoopGroup；其 stop/restart 测试应覆盖“有活动隧道/在途清理 future”的场景，避免等待链卡住。建议本变更先落。
+
+### D7. 兼容性范围
 
 | 组合 | 行为 |
 |---|---|

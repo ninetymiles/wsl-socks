@@ -16,7 +16,6 @@ import org.slf4j.LoggerFactory;
 public class WsProxyRawToWs extends SimpleChannelInboundHandler<ByteBuf> {
 
     private static final Logger sLogger = LoggerFactory.getLogger(WsProxyRawToWs.class);
-    private static final int FRAME_LIMIT = (1 << 16) - 1; // 65535
 
     private final Channel mOutput; // WebSocket channel
 
@@ -30,7 +29,7 @@ public class WsProxyRawToWs extends SimpleChannelInboundHandler<ByteBuf> {
         sLogger.trace("RawToWs read data:{}", data.readableBytes());
         int start = 0;
         do {
-            int length = Math.min(FRAME_LIMIT, data.readableBytes() - start);
+            int length = Math.min(WsProxyProtocol.FRAME_LIMIT, data.readableBytes() - start);
             sLogger.trace("RawToWs write {}-{}/{}", start, (start + length - 1), data.readableBytes());
             mOutput.writeAndFlush(new BinaryWebSocketFrame(data.retainedSlice(start, length)));
             start += length;

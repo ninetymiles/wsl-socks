@@ -19,8 +19,6 @@ public class WsServerPathInterceptor extends SimpleChannelInboundHandler<FullHtt
 
     private static final Logger sLogger = LoggerFactory.getLogger(WsServerPathInterceptor.class);
 
-    private static final String WS_SUBPROTOCOL = "com.rex.websocket.protocol.proxy2";
-
     private final EventLoopGroup mWorkerGroup;
     private final WslServer.Configuration mConfig;
 
@@ -37,7 +35,7 @@ public class WsServerPathInterceptor extends SimpleChannelInboundHandler<FullHtt
             sLogger.debug("channel {} handshaker websocket", ctx.channel().remoteAddress());
 
             ctx.pipeline()
-                    .addLast(new WebSocketServerProtocolHandler(request.uri(), WS_SUBPROTOCOL, true))
+                    .addLast(new WebSocketServerProtocolHandler(request.uri(), WsProxyProtocol.SUB_PROTOCOL, true))
                     .addLast(new SimpleUserEventChannelHandler<WebSocketServerProtocolHandler.HandshakeComplete>() {
                         @Override
                         protected void eventReceived(ChannelHandlerContext ctx, WebSocketServerProtocolHandler.HandshakeComplete evt) throws Exception {

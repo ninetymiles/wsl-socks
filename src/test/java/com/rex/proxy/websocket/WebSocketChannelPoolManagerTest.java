@@ -2,11 +2,8 @@ package com.rex.proxy.websocket;
 
 import com.rex.proxy.WslLocal;
 import com.rex.proxy.WslServer;
-import com.rex.proxy.websocket.control.ControlMessage;
 import com.rex.proxy.websocket.control.WsProxyControlCodec;
 import io.netty.channel.Channel;
-import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.util.concurrent.Future;
 import org.junit.After;
@@ -14,8 +11,6 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.net.URI;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
@@ -112,24 +107,6 @@ public class WebSocketChannelPoolManagerTest {
             assertTrue("Channel should be active", channel.isActive());
             assertNotNull("Control codec should be installed after handshake",
                     channel.pipeline().get(WsProxyControlCodec.class));
-
-            final BlockingQueue<ControlMessage> responses = new LinkedBlockingQueue<>();
-            channel.pipeline().addLast(new SimpleChannelInboundHandler<ControlMessage>() {
-                @Override
-                protected void channelRead0(ChannelHandlerContext ctx, ControlMessage msg) {
-                    responses.add(msg);
-                }
-            });
-
-            ControlMessage echo = new ControlMessage();
-            echo.type = "request";
-            echo.action = "echo";
-            channel.writeAndFlush(echo);
-
-            ControlMessage response = responses.poll(5, TimeUnit.SECONDS);
-            assertNotNull("Acquired channel should accept control messages immediately", response);
-            assertEquals("response", response.type);
-            assertEquals("echo", response.action);
         } finally {
             channel.close();
         }

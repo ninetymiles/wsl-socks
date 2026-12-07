@@ -16,70 +16,11 @@ public class Wsl {
 
     static final String ENV_CONFIG = "WSL_CONF";
 
-    public static class Configuration {
-        public String bindAddress;
-        public Integer bindPort;
-        public Boolean ssl;
-        public String sslCert;
-        public String sslKey; // In PKCS8 format
-        public String sslKeyPassword; // Leave it null if key not encrypted
-        public String proxyUid; // Leave it null if you do not need auth
-        public String proxyPath; // Leave it null if accept all http path upgrading
-        public Configuration() {
-        }
-        public Configuration(int port) {
-            bindPort = port;
-        }
-        public Configuration(String addr, int port) {
-            this(port);
-            bindAddress = addr;
-        }
-        public Configuration(String addr, int port, String cert, String key) {
-            this(addr, port);
-            ssl = true;
-            sslCert = cert;
-            sslKey = key;
-        }
-        public Configuration(String addr, int port, String cert, String key, String keyPassword) {
-            this(addr, port, cert, key);
-            sslKeyPassword = keyPassword;
-        }
-        @Override
-        public String toString() {
-            StringBuilder builder = new StringBuilder();
-            builder.append("<@");
-            builder.append(Integer.toHexString(hashCode()));
-            builder.append(" bindAddress:").append(bindAddress);
-            builder.append(" bindPort:").append(bindPort);
-            builder.append(" ssl:").append(ssl);
-            builder.append(" sslCert:").append(sslCert);
-            builder.append(" sslKey:").append(sslKey);
-            builder.append(" sslKeyPassword:").append(sslKeyPassword);
-            builder.append(" proxyUid:").append(proxyUid);
-            builder.append(" proxyPath:").append(proxyPath);
-            builder.append(">");
-            return builder.toString();
-        }
-    }
-    private final Configuration mConfig = new Configuration("0.0.0.0", 9777);
-
     /**
      * Construct the server
      */
     public Wsl() {
         sLogger.trace("<init>");
-    }
-
-    synchronized public Wsl config(Configuration conf) {
-        if (conf.bindAddress != null) mConfig.bindAddress = conf.bindAddress;
-        if (conf.bindPort != null) mConfig.bindPort = conf.bindPort;
-        if (conf.ssl != null) mConfig.ssl = conf.ssl;
-        if (conf.sslCert != null) mConfig.sslCert = conf.sslCert;
-        if (conf.sslKey != null) mConfig.sslKey = conf.sslKey;
-        if (conf.sslKeyPassword != null) mConfig.sslKeyPassword = conf.sslKeyPassword;
-        if (conf.proxyUid != null) mConfig.proxyUid = conf.proxyUid;
-        if (conf.proxyPath != null) mConfig.proxyPath = conf.proxyPath;
-        return this;
     }
 
     // Start proxy server

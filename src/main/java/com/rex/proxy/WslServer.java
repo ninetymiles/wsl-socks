@@ -5,11 +5,16 @@ import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.group.ChannelGroup;
+import io.netty.channel.group.DefaultChannelGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.util.SelfSignedCertificate;
+import io.netty.util.concurrent.EventExecutor;
+import io.netty.util.concurrent.Future;
+import io.netty.util.concurrent.GlobalEventExecutor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -23,6 +28,8 @@ import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * WebSocket proxy server
@@ -31,10 +38,12 @@ public class WslServer {
 
     private static final Logger sLogger = LoggerFactory.getLogger(WslServer.class);
 
-    private final EventLoopGroup mBossGroup = new NioEventLoopGroup(1);
-    private final EventLoopGroup mWorkerGroup = new NioEventLoopGroup(); // Default use Runtime.getRuntime().availableProcessors() * 2
+    private EventLoopGroup mBossGroup;
+    private EventLoopGroup mWorkerGroup; // Default use Runtime.getRuntime().availableProcessors() * 2
+    private ChannelGroup mChildGroup;
 
     private ChannelFuture mChannelFuture;
+    private final AtomicBoolean mRunning = new AtomicBoolean();
 
     public static class Configuration {
         public String bindAddress;
@@ -160,17 +169,23 @@ public class WslServer {
         SocketAddress address = new InetSocketAddress(mConfig.bindAddress, mConfig.bindPort);
         sLogger.trace("start address=<{}>", address);
 
+        // Recreate the event loops and the child registry on every start, a stop
+        // shuts the previous ones down and clears the fields.
+        ensureGroups();
+        mChildGroup = new DefaultChannelGroup("wsl-server", GlobalEventExecutor.INSTANCE);
+
         mChannelFuture = new ServerBootstrap()
                 .group(mBossGroup, mWorkerGroup)
                 .channel(NioServerSocketChannel.class)
                 .option(ChannelOption.SO_REUSEADDR, true)
-                .childHandler(new WsServerInitializer(mWorkerGroup, mConfig, sslContext))
+                .childHandler(new WsServerInitializer(mWorkerGroup, mConfig, sslContext, mChildGroup))
                 .childOption(ChannelOption.SO_KEEPALIVE, true)
                 .bind(address)
                 .syncUninterruptibly();
 
         SocketAddress sockAddr = mChannelFuture.channel().localAddress();
         sLogger.info("Listening on {}", sockAddr);
+        mRunning.set(true);
         return this;
     }
 
@@ -179,22 +194,68 @@ public class WslServer {
      */
     synchronized public WslServer stop() {
         sLogger.info("Stopping server");
-        if (mChannelFuture == null) {
+        if (!mRunning.compareAndSet(true, false)) {
             sLogger.warn("not started");
             return this;
         }
-        mChannelFuture.channel()
-                .close()
-                .syncUninterruptibly();
-        sLogger.trace("close sync");
 
-        mChannelFuture.channel()
-                .closeFuture()
-                .syncUninterruptibly();
-        sLogger.trace("close future sync");
-
+        final ChannelFuture listener = mChannelFuture;
+        final EventLoopGroup boss = mBossGroup;
+        final EventLoopGroup worker = mWorkerGroup;
         mChannelFuture = null;
+        mBossGroup = null;
+        mWorkerGroup = null;
+
+        // Stop accepting first, then drop the accepted connections. Target channels
+        // created for tunnels belong to the worker group and are released by its
+        // shutdown below.
+        if (listener != null) {
+            listener.channel().close().syncUninterruptibly();
+        }
+        if (mChildGroup != null) {
+            mChildGroup.close().awaitUninterruptibly();
+        }
+        shutdownGroup(boss);
+        shutdownGroup(worker);
         return this;
+    }
+
+    private void ensureGroups() {
+        if (mBossGroup == null) {
+            mBossGroup = new NioEventLoopGroup(1);
+        }
+        if (mWorkerGroup == null) {
+            mWorkerGroup = new NioEventLoopGroup();
+        }
+    }
+
+    /**
+     * Shut a group down without deadlocking when called from its own event loop.
+     */
+    private static void shutdownGroup(EventLoopGroup group) {
+        if (group == null) {
+            return;
+        }
+        Future<?> future = group.shutdownGracefully(0, 5, TimeUnit.SECONDS);
+        if (!inEventLoop(group)) {
+            future.awaitUninterruptibly();
+        }
+    }
+
+    private static boolean inEventLoop(EventLoopGroup group) {
+        for (EventExecutor executor : group) {
+            if (executor.inEventLoop()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Visible for tests: the accepted child channels of the running listener.
+     */
+    ChannelGroup childChannels() {
+        return mChildGroup;
     }
 
     public int port() {

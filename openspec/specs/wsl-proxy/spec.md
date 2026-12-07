@@ -77,6 +77,7 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 - **WHEN** 已配置认证但请求缺少或携带错误的 `Proxy-Authorization`
 - **THEN** 返回 `407` 并关闭连接
+- **AND** 不得继续建立目标连接或消费目标侧资源
 
 #### Scenario: 目标不可达
 
@@ -443,3 +444,23 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 - **WHEN** 执行 Docker 构建并传入 `VER`
 - **THEN** 生成以 Java 8 JRE 为运行时、可直接运行 `wsl-socks` 的镜像
+
+### Requirement: 运行生命周期
+
+本地端与服务端 SHALL 支持显式启动与停止。停止时 SHALL 关闭监听 channel、已接入的 child channel 以及各自拥有的 EventLoopGroup；重复停止 SHALL 幂等；停止后 SHALL 允许重新启动。
+
+#### Scenario: 停止释放活动连接
+
+- **WHEN** 调用本地端或服务端的 `stop`
+- **THEN** 监听 channel、已接入连接、目标连接与 WebSocket 连接被关闭
+- **AND** 对应 EventLoopGroup 被优雅关闭，不残留非 daemon 线程
+
+#### Scenario: 重复停止
+
+- **WHEN** 对已停止的实例再次调用 `stop`
+- **THEN** 不抛异常、不重复关闭资源
+
+#### Scenario: 停止后重新启动
+
+- **WHEN** 停止后再次调用 `start`
+- **THEN** 重新绑定监听地址并接受新连接
