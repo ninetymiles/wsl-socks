@@ -2,20 +2,19 @@
 
 ## Context
 
-`proxyCertVerify` 是 `Boolean`，未配置时为 null；`PooledWsClientInitializer` 直接 `!mConfig.proxyCertVerify` 导致 NPE。SSL context 初始化失败只打 WARN，随后 pipeline 不含 TLS handler，形成静默明文降级。服务端把 `proxy2` 作为“支持列表”传给 Netty，但 Netty 在客户端未提供时仍完成握手。auth 与日志存在一组独立的安全问题。
+SSL context 初始化失败只打 WARN，随后 pipeline 不含 TLS handler，形成静默明文降级。服务端把 `proxy2` 作为“支持列表”传给 Netty，但 Netty 在客户端未提供时仍完成握手。auth 与日志存在一组独立的安全问题。`proxyCertVerify` 未配置导致的 NPE 与默认值语义已拆分到 `fix-wss-cert-verify-npe`。
 
 ## Goals / Non-Goals
 
-**Goals:** 证书校验默认安全且失败可见；子协议成为强制契约；默认监听风险可见；auth 计算跨平台一致且抗时序；凭据不落日志。
+**Goals:** SSL 初始化失败可见且不降级；子协议成为强制契约；默认监听风险可见；auth 计算跨平台一致且抗时序；凭据不落日志。
 **Non-Goals:** 不改变默认监听地址；不强制启用 auth（只告警）；不改变 token 的线上格式。
 
 ## Decisions
 
-### D1. `proxyCertVerify` 默认 true，SSL 失败快速失败
+### D1. SSL 初始化失败快速失败
 
-- 配置字段改为 `boolean` 或在读取时用 `Boolean.TRUE.equals`，未配置即校验证书。
 - `SslContextBuilder.build()` 抛异常时抛出初始化错误：客户端建链失败、服务端启动失败；不再继续无 TLS 的 pipeline。
-- 保留 `proxyCertVerify=false` 作为显式跳过校验的开关。
+- `proxyCertVerify` 的默认值与 NPE 修复由 `fix-wss-cert-verify-npe` 处理，本变更不重复。
 
 ### D2. 服务端强制 `proxy2`
 
@@ -51,12 +50,11 @@
 ## Risks / Trade-offs
 
 - [强制子协议拒绝现有客户端] → 发布说明标注；如无法接受，可先 WARN 一个版本再强制。
-- [证书校验默认 true] → 使用自签证书的用户必须显式 `proxyCertVerify=false`；README 已说明。
 - [日志脱敏] → 排障时凭据不可见；通过“结果 + 失败原因”日志弥补。
 - [恒定时间比较] → 对 Base64 解码后再比较，避免字符串比较的短路差异。
 
 ## Migration Plan
 
 1. 服务端先行：子协议强制 + 启动 WARN + 日志脱敏。
-2. 客户端随后：证书默认值与 SSL fail-fast、UTF-8/恒定时间/SecureRandom。
+2. 客户端随后：SSL fail-fast、UTF-8/恒定时间/SecureRandom。
 3. 回归：wss 自签 + 默认 verify（应失败）、显式 false（应成功）、缺子协议（应拒绝）、非 ASCII 主机名、日志扫描无凭据。

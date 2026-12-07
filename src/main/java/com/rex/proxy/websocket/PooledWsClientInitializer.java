@@ -47,7 +47,8 @@ public class PooledWsClientInitializer extends ChannelInitializer<SocketChannel>
         if ("wss".equalsIgnoreCase(mConfig.proxyUri.getScheme())) {
             try {
                 SslContextBuilder builder = SslContextBuilder.forClient();
-                if (!mConfig.proxyCertVerify) {
+                // An omitted value defaults to verifying the server certificate
+                if (Boolean.FALSE.equals(mConfig.proxyCertVerify)) {
                     builder.trustManager(InsecureTrustManagerFactory.INSTANCE);
                 }
                 mSslContext = builder.build();

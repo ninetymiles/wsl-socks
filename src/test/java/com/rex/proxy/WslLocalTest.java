@@ -17,6 +17,7 @@ import org.slf4j.LoggerFactory;
 import java.io.BufferedReader;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.*;
 import java.net.Authenticator;
@@ -692,6 +693,41 @@ public class WslLocalTest {
         local.stop();
         remote.stop();
         server.close();
+    }
+
+    // Test wss without proxyCertVerify verifies the server certificate, self-signed must fail
+    @Test
+    public void testWssProxyVerifyCertByDefault() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+
+        WslServer remote = new WslServer()
+                .config(new WslServer.Configuration("127.0.0.1", 0,
+                        ClassLoader.getSystemResource("test.cert.pem").getFile(),
+                        ClassLoader.getSystemResource("test.key.p8.pem").getFile()))
+                .start();
+
+        WslLocal.Configuration localConfig = new WslLocal.Configuration();
+        localConfig.bindPort = 0; // auto select port
+        localConfig.proxyUri = new URI("wss://127.0.0.1:" + remote.port() + "/");
+        // proxyCertVerify omitted, default true rejects the self-signed certificate
+        WslLocal local = new WslLocal()
+                .config(localConfig)
+                .start();
+
+        try {
+            HttpURLConnection httpConn = (HttpURLConnection) new URL("http://127.0.0.1:" + server.getPort() + "/")
+                    .openConnection(new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", local.port())));
+            httpConn.setConnectTimeout(5000);
+            httpConn.getResponseCode();
+            fail("Self-signed certificate must be rejected when proxyCertVerify is omitted");
+        } catch (IOException expected) {
+            // Expected, certificate verification failed
+        } finally {
+            local.stop();
+            remote.stop();
+            server.close();
+        }
     }
 
     @Test

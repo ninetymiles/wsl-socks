@@ -4,7 +4,7 @@
 
 ### Requirement: WebSocket 隧道建链
 
-客户端 SHALL 在 WebSocket 握手时使用子协议 `com.rex.websocket.protocol.proxy2`；服务端 SHALL 声明支持该子协议，并 SHALL 校验客户端提供的子协议包含 `proxy2`，缺失或不匹配时拒绝握手。服务端 SHALL 支持按 `proxyPath` 前缀过滤升级请求，支持可选 TLS，支持指定 PEM 证书与 PKCS#8 私钥，未指定证书时自动生成自签名证书。客户端在 `wss` 场景下 SHALL 默认校验证书；只有显式配置 `proxyCertVerify=false` 时才接受任意证书；SSL context 或证书加载失败时 SHALL 拒绝建链，不得退回明文。服务端在绑定非 loopback 地址且未配置 `proxyUid` 时 SHALL 输出启动 WARN。服务端 SHALL 继续接受不支持连接复用的旧客户端：每条 WebSocket 只发送一次 `connect`、逐请求携带 token、不发送 `disconnect`。
+客户端 SHALL 在 WebSocket 握手时使用子协议 `com.rex.websocket.protocol.proxy2`；服务端 SHALL 声明支持该子协议，并 SHALL 校验客户端提供的子协议包含 `proxy2`，缺失或不匹配时拒绝握手。服务端 SHALL 支持按 `proxyPath` 前缀过滤升级请求，支持可选 TLS，支持指定 PEM 证书与 PKCS#8 私钥，未指定证书时自动生成自签名证书。SSL context 或证书加载失败时 SHALL 拒绝建链，不得退回明文。`proxyCertVerify` 的默认值语义由 `fix-wss-cert-verify-npe` 的“WSS 证书校验默认值”要求定义。服务端在绑定非 loopback 地址且未配置 `proxyUid` 时 SHALL 输出启动 WARN。服务端 SHALL 继续接受不支持连接复用的旧客户端：每条 WebSocket 只发送一次 `connect`、逐请求携带 token、不发送 `disconnect`。
 
 #### Scenario: 路径不匹配
 
@@ -20,11 +20,6 @@
 
 - **WHEN** `proxyUri` 使用 `wss` 且显式配置 `proxyCertVerify=false`
 - **THEN** 客户端接受任意服务端证书
-
-#### Scenario: 证书校验默认生效
-
-- **WHEN** `proxyUri` 使用 `wss` 且未配置 `proxyCertVerify`
-- **THEN** 客户端按默认 `true` 校验服务端证书，不因空值失败
 
 #### Scenario: SSL 初始化失败
 

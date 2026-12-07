@@ -266,7 +266,7 @@ WslLocal 入站
 |---|---|---|---|---|
 | G1 | P0 | 已解决：目标正常关闭时通过 `closed` 事件通知客户端，保留 WebSocket 与授权 | [onTargetClosed](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L254-L291)、[closed 处理](/src/main/java/com/rex/proxy/websocket/WsClientHandler.java#L64-L76) | 由 `add-ws-target-closed-event` 落地 |
 | G2 | P2 | 等待 `hello`/`authorized` 的计时为固定 10 秒常量，有意不提供配置 | [WsChannelAuthenticator.scheduleTimeout](/src/main/java/com/rex/proxy/websocket/WsChannelAuthenticator.java#L147-L161) | 超时已能快速失败；需要调整时修改常量并发布新版本 |
-| G4 | P0 | `wss` 未配置 `proxyCertVerify` 时 `Boolean` 拆箱 NPE | [PooledWsClientInitializer](/src/main/java/com/rex/proxy/websocket/PooledWsClientInitializer.java#L48-L59) | 使用可信证书但不写该配置的用户无法建链 |
+| G4 | P0 | 已解决：`wss` 未配置 `proxyCertVerify` 时默认按 `true` 校验证书，不再拆箱 NPE | [PooledWsClientInitializer](/src/main/java/com/rex/proxy/websocket/PooledWsClientInitializer.java#L49-L54) | 由 `fix-wss-cert-verify-npe` 落地 |
 | G5 | P1 | 目标空闲 900 秒硬编码，且静默关闭合法长连接 | [TARGET_IDLE_SECONDS](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L42) | SSH/IMAP 等空闲长连接被关闭；客户端现可收到 `closed` 通知 |
 | G6 | P1 | 数据面无 tunnel id/无 drain，复用串流只能尽力避免 | [RawToWs](/src/main/java/com/rex/proxy/websocket/WsProxyRawToWs.java#L28-L38)、[design 历史结论](/openspec/changes/archive/2026-12-05-fix-ws-pool-handler-lifecycle/design.md#L131) | 旧隧道最后若干帧可能写入新隧道 |
 | G7 | P1 | 不实现“未读入站数据”检查：Netty 没有可靠的未读字节 API | [release0](/src/main/java/com/rex/proxy/websocket/WebSocketChannelPoolManager.java#L203-L240) | 不单独开变更；spec 不承诺该检查，隔离由 G6 屏障 + handler 边界 + active 保证 |

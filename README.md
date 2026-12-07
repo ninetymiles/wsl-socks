@@ -138,7 +138,7 @@ sslKey=proxy.key.pem
 sslKeyPassword=PASSWORD
 ```
 
-If your server have a domain and a well trusted certificate (e.g. Issued by LetsEncrypt), you can remove 'proxyCertVerify' from local config or set it to 'true'.
+If your server have a domain and a well trusted certificate (e.g. Issued by LetsEncrypt), you can remove 'proxyCertVerify' from local config or set it to 'true'. Verifying the server certificate is the default.
 
 #### Authenticate
 
