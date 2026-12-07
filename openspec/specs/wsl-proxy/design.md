@@ -200,7 +200,7 @@ WslLocal 入站
 - `WsProxyRawToWs` 按 65535 字节拆分；`WsProxyWsToRaw` 把帧内容写回 TCP。
 - 数据面没有 tunnel id、消息边界或 EOF 标记；一条 WebSocket 同一时刻只有一个目标。
 - 复用隔离依靠双侧顺序屏障：客户端在 `disconnect` 前停止本地 → WS 写入，服务端在旧目标清理完成前不回复 `success`；不新增线上消息，旧客户端 + 新服务端天然不复用。
-- 没有显式背压：不检查 `isWritable()`，也不暂停 `autoRead`；慢对端会把数据堆在 Netty outbound buffer。
+- 背压：两个转发 handler 写入后检查目的 `isWritable()`；不可写时暂停源 `autoRead`，目的恢复可写或关闭时由 `WritabilityRelayHandler` 恢复源读取；池化 WebSocket 归还前由 `release0` 复位 `autoRead`。上界为高水位加一次源读取；WS 源暂停会延迟该连接上的控制消息，属标准背压取舍。
 - 异常路径：`WsProxyRawToWs` 在目标异常时移除自身与 WS 侧 handler；`WsProxyWsToRaw` 在 WS 异常时关闭目标。
 
 ## Close / Ownership Matrix (as-built)
@@ -276,7 +276,7 @@ WslLocal 入站
 | G10 | P1 | 已解决：`hello` 在 ready 之前由 `WsChannelAuthenticator` 消费，握手与授权合并为一个 ready 阶段 | [WsChannelAuthenticator](/src/main/java/com/rex/proxy/websocket/WsChannelAuthenticator.java) | 由 `move-ws-auth-into-acquire-ready` 落地 |
 | G11 | P1 | 服务端不强制 `proxy2` 子协议 | [WsServerPathInterceptor](/src/main/java/com/rex/proxy/websocket/WsServerPathInterceptor.java#L40) | 任意 WS 客户端可升级，协议契约不被强制 |
 | G12 | P1 | 默认 `0.0.0.0` 且 auth 可选 | [WslServer.Configuration](/src/main/java/com/rex/proxy/WslServer.java#L39-L48) | 默认暴露开放代理 |
-| G13 | P1 | 无背压 | [RawToWs](/src/main/java/com/rex/proxy/websocket/WsProxyRawToWs.java#L35)、[WsToRaw](/src/main/java/com/rex/proxy/websocket/WsProxyWsToRaw.java#L29) | 计划由 `add-ws-flow-control` 用标准 `autoRead` 背压解决；WS 控制消息可能延迟 |
+| G13 | P1 | 已解决：数据面使用标准 `autoRead` 背压，目的不可写时暂停源，恢复可写/关闭时恢复，归还池前复位 | [WritabilityRelayHandler](/src/main/java/com/rex/proxy/websocket/WritabilityRelayHandler.java)、[RawToWs](/src/main/java/com/rex/proxy/websocket/WsProxyRawToWs.java#L38-L47)、[WsToRaw](/src/main/java/com/rex/proxy/websocket/WsProxyWsToRaw.java#L31-L40)、[release0](/src/main/java/com/rex/proxy/websocket/WebSocketChannelPoolManager.java#L239-L241) | 由 `add-ws-flow-control` 落地；WS 控制消息可能延迟 |
 | G14 | P1 | 已解决：目标失败只结束本次隧道，保留 WebSocket 与授权并归还池；`reject` 仍关闭 | [handleConnectFailure](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L183-L199)、[onConnectFailed](/src/main/java/com/rex/proxy/websocket/PooledWebSocketConnector.java#L189-L206) | 由 `keep-ws-on-connect-failure` 落地 |
 | G15 | P1 | 已解决：`stop` 关闭监听、child、目标/WS 连接并优雅关闭 EventLoopGroup；重复 stop 幂等，stop 后可重启 | [WslLocal.stop](/src/main/java/com/rex/proxy/WslLocal.java#L176-L204)、[WslServer.stop](/src/main/java/com/rex/proxy/WslServer.java#L195-L223) | 由 `cleanup-ws-lifecycle` 落地 |
 | G16 | P2 | 已解决：生产控制 handler 仅保留授权、`connect`、`disconnect`，`echo` 已移除 | [WsProxyControlHandler](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L60-L78) | 由 `cleanup-ws-lifecycle` 落地 |

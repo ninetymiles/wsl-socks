@@ -137,6 +137,7 @@ public class ConnectionPoolIntegrationTest {
             assertSame("Failed tunnel must return the same pooled connection", pooled, again);
             assertTrue("Returned connection must stay active", again.isActive());
             assertNull("Tunnel handlers must be removed", again.pipeline().get(WsClientHandler.class));
+            assertNull("Tunnel relay must be removed", again.pipeline().get(WritabilityRelayHandler.class));
             assertTrue("The control codec must be the last handler",
                     again.pipeline().lastContext().handler() instanceof WsProxyControlCodec);
             assertEquals("Failure must be reported once", 1, failedCount.get());
@@ -515,6 +516,81 @@ public class ConnectionPoolIntegrationTest {
             echoServerA.stop();
             echoServerB.stop();
         }
+    }
+
+    @Test
+    public void testBackpressureRecoversAfterSlowConsumer() throws Exception {
+        final byte[] payload = new byte[2 * 1024 * 1024];
+        for (int i = 0; i < payload.length; i++) {
+            payload[i] = (byte) (i % 251);
+        }
+
+        ServerSocket payloadServer = new ServerSocket(0);
+        Thread writer = new Thread(() -> {
+            try (Socket socket = payloadServer.accept()) {
+                socket.getOutputStream().write(payload);
+                socket.getOutputStream().flush();
+            } catch (IOException ignored) {
+                // Closed by the test
+            }
+        });
+        writer.setDaemon(true);
+        writer.start();
+
+        WslServer server = new WslServer()
+                .config(new WslServer.Configuration("127.0.0.1", 0))
+                .start();
+        WslLocal.Configuration config = new WslLocal.Configuration();
+        config.bindAddress = "127.0.0.1";
+        config.bindPort = 0;
+        config.proxyUri = new URI("ws://127.0.0.1:" + server.port() + "/");
+        config.poolMaxConnections = 1;
+        WslLocal local = new WslLocal().config(config).start();
+
+        try {
+            Socket client = new Socket();
+            // A tiny receive buffer makes the consumer fall behind quickly
+            client.setReceiveBufferSize(4096);
+            client.connect(new InetSocketAddress("127.0.0.1", local.port()), 3000);
+            client.setSoTimeout(30000);
+            try {
+                socksHandshake(client, "127.0.0.1", payloadServer.getLocalPort());
+
+                // Stop consuming, the tunnel must apply backpressure instead of buffering forever
+                Thread.sleep(1500);
+
+                DataInputStream in = new DataInputStream(client.getInputStream());
+                byte[] received = new byte[payload.length];
+                in.readFully(received);
+                assertArrayEquals("All bytes must arrive after the slow consumer resumes", payload, received);
+            } finally {
+                client.close();
+            }
+        } finally {
+            local.stop();
+            server.stop();
+            payloadServer.close();
+        }
+    }
+
+    private void socksHandshake(Socket client, String host, int targetPort) throws Exception {
+        DataOutputStream out = new DataOutputStream(client.getOutputStream());
+        DataInputStream in = new DataInputStream(client.getInputStream());
+
+        out.write(new byte[] { 0x05, 0x01, 0x00 });
+        assertEquals(0x05, in.readUnsignedByte());
+        assertEquals(0x00, in.readUnsignedByte());
+
+        out.writeByte(0x05);
+        out.writeByte(0x01);
+        out.writeByte(0x00);
+        out.writeByte(0x01);
+        out.write(InetAddress.getByName(host).getAddress());
+        out.writeShort(targetPort);
+
+        byte[] response = new byte[10];
+        in.readFully(response);
+        assertEquals(0x00, response[1]);
     }
 
     private void socksSendAndClose(int proxyPort, String host, int targetPort, String payload) throws Exception {

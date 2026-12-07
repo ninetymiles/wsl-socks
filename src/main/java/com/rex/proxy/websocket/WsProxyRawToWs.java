@@ -34,6 +34,17 @@ public class WsProxyRawToWs extends SimpleChannelInboundHandler<ByteBuf> {
             mOutput.writeAndFlush(new BinaryWebSocketFrame(data.retainedSlice(start, length)));
             start += length;
         } while (start < data.readableBytes());
+
+        if (!mOutput.isWritable()) {
+            sLogger.trace("WebSocket not writable, pause reading {}", ctx.channel());
+            ctx.channel().config().setAutoRead(false);
+
+            // The destination may become writable between the check and the pause, and the
+            // writability event would then be lost. Re-check to close the race.
+            if (mOutput.isWritable()) {
+                ctx.channel().config().setAutoRead(true);
+            }
+        }
     }
 
     @Override // SimpleChannelInboundHandler

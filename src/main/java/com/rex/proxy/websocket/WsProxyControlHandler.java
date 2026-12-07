@@ -136,6 +136,8 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                             }
                         });
                         ch.pipeline().addLast(new WsProxyRawToWs(ctx.channel()));
+                        // Resume the WebSocket when the target becomes writable again
+                        ch.pipeline().addLast(new WritabilityRelayHandler(ctx.channel()));
 
                         ch.closeFuture().addListener(new ChannelFutureListener() {
                             @Override
@@ -170,6 +172,8 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
 
                                 ctx.channel().attr(ATTR_TARGET).set(target);
                                 ctx.pipeline().addLast(new WsProxyWsToRaw(target));
+                                // Resume the target when the WebSocket becomes writable again
+                                ctx.pipeline().addLast(new WritabilityRelayHandler(target));
 
                                 ControlMessage resp = new ControlMessage();
                                 resp.type = "response";
@@ -246,6 +250,9 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
         if (ctx.pipeline().get(WsProxyWsToRaw.class) != null) {
             ctx.pipeline().remove(WsProxyWsToRaw.class);
         }
+        if (ctx.pipeline().get(WritabilityRelayHandler.class) != null) {
+            ctx.pipeline().remove(WritabilityRelayHandler.class);
+        }
 
         final Future<Void> pending = ctx.channel().attr(ATTR_TARGET_CLEANUP).get();
         if (target == null) {
@@ -294,6 +301,9 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                     ctx.channel().attr(ATTR_TARGET).set(null);
                     if (ctx.pipeline().get(WsProxyWsToRaw.class) != null) {
                         ctx.pipeline().remove(WsProxyWsToRaw.class);
+                    }
+                    if (ctx.pipeline().get(WritabilityRelayHandler.class) != null) {
+                        ctx.pipeline().remove(WritabilityRelayHandler.class);
                     }
                     sendTargetClosed(ctx, gen);
                 }

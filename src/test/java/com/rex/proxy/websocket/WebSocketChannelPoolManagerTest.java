@@ -184,6 +184,25 @@ public class WebSocketChannelPoolManagerTest {
     }
 
     @Test
+    public void testReleaseRestoresAutoRead() throws Exception {
+        Channel first = acquire();
+        // Simulate a tunnel that paused reads because the destination was not writable
+        first.config().setAutoRead(false);
+        assertFalse("Precondition: reads are paused", first.config().isAutoRead());
+
+        poolManager.release(first);
+        Thread.sleep(500);
+
+        Channel second = acquire();
+        try {
+            assertSame("The paused channel should be reused after release", first, second);
+            assertTrue("A released channel must never keep reads disabled", second.config().isAutoRead());
+        } finally {
+            poolManager.release(second);
+        }
+    }
+
+    @Test
     public void testAcquireTimeoutFails() throws Exception {
         config.poolMaxConnections = 1;
         poolManager.init(config, group);

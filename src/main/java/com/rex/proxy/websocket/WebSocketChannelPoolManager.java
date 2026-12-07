@@ -236,6 +236,8 @@ public class WebSocketChannelPoolManager {
             return;
         }
 
+        // A tunnel may have paused reads for backpressure, never hand a paused channel back
+        channel.config().setAutoRead(true);
         pool.release(channel);
     }
 

@@ -93,6 +93,10 @@ public class WsClientHandlerPooledTest {
         assertTrue("Channel should stay active after success", wsChannel.isActive());
         assertNotNull("Should install WebSocket to raw handler",
                 wsChannel.pipeline().get(WsProxyWsToRaw.class));
+        assertNotNull("Should install the writability relay on the WebSocket pipeline",
+                wsChannel.pipeline().get(WritabilityRelayHandler.class));
+        assertNotNull("Should install the writability relay on the local pipeline",
+                localChannel.pipeline().get(WritabilityRelayHandler.class));
         assertEquals(Boolean.TRUE, wsChannel.attr(WsClientHandler.ATTR_ESTABLISHED).get());
         assertNotNull("Handler must stay in the pipeline to receive closed",
                 wsChannel.pipeline().get(WsClientHandler.class));

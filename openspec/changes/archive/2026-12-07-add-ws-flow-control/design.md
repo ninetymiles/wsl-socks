@@ -25,7 +25,7 @@
 - 持有源 channel 引用；`isWritable()` 为 true 时打开源 `autoRead`。
 - 对于 WS 目的 channel，relay 作为隧道级 handler 加在 codec 之后，`release0` 会移除。
 - 对于目标/本地 channel，relay 随 channel 关闭而销毁。
-- 目的关闭时，relay 关闭源或恢复读取，避免源永久 paused。
+- 目的关闭时，relay 只恢复源 `autoRead`，不主动关闭源；关闭仍由现有 close 路径负责，避免与池化复用语义冲突。
 
 ### D3. 水位
 
@@ -38,15 +38,23 @@
 - 这是标准背压的已知取舍；spec 已明确记录。
 - 如果未来控制延迟不可接受，再考虑有界队列方案（另立变更）。
 
+### D5. 池归还复位
+
+- 暂停状态记录在 channel 配置（`autoRead`）而非 handler 上，移除 handler 不会复位。
+- `release0` 在归还前显式 `setAutoRead(true)`（幂等），避免暂停状态跨隧道传播，保证下一次 acquire 能读到 `success`。
+- relay 不单独依赖自移除：WS 侧由隧道边界移除（`release0`），目标/本地侧随 channel 关闭销毁。
+
 ## Risks / Trade-offs
 
-- [WS 控制消息延迟] → 接受并记录；G6 的 fire-and-forget disconnect 不依赖立即处理。
-- [源永久 paused] → 目的关闭时 relay 必须恢复/关闭源；测试覆盖。
-- [双向同时拥塞] → 两个方向独立暂停/恢复，不构成环；测试覆盖。
+- [WS 控制消息延迟] → 接受并记录；G6 的 fire-and-forget disconnect 不依赖立即处理，恢复后按序处理。
+- [源永久 paused] → 目的关闭时 relay 只恢复源；池化连接归还前由 `release0` 复位，测试覆盖。
+- [暂停状态跨隧道] → 归还前 `setAutoRead(true)`，下一隧道能收到 `success`；测试覆盖。
+- [双向同时拥塞] → 两个方向独立暂停/恢复，不构成环；单元测试分别覆盖，不另做组合用例。
 - [水位默认值] → 先默认；后续可配。
 
 ## Migration Plan
 
 1. 两个数据 handler 加 `isWritable` 检查与源 `autoRead` 控制。
 2. 新增 relay 并挂到目的 channel。
-3. 回归慢目的端、恢复、关闭、双向拥塞。
+3. `release0` 归还前复位 `autoRead`。
+4. 回归慢目的端、恢复、关闭、暂停态归还与 relay 清理。

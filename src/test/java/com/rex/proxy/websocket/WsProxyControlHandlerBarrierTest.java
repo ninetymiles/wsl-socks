@@ -68,6 +68,7 @@ public class WsProxyControlHandlerBarrierTest {
     public void testCloseTargetCompletesAfterTargetLoopRuns() {
         ChannelHandlerContext ctx = mChannel.pipeline().context(mHandler);
         EmbeddedChannel oldTarget = new EmbeddedChannel(new WsProxyRawToWs(mChannel));
+        mChannel.pipeline().addLast(new WritabilityRelayHandler(oldTarget));
         mChannel.attr(ATTR_TARGET).set(oldTarget);
 
         Future<Void> cleanup = mHandler.closeTarget(ctx);
@@ -80,6 +81,7 @@ public class WsProxyControlHandlerBarrierTest {
         assertFalse("Previous target must be closed", oldTarget.isOpen());
         assertNull("No target must remain attached", mChannel.attr(ATTR_TARGET).get());
         assertNull("No relay handler must remain", mChannel.pipeline().get(WsProxyWsToRaw.class));
+        assertNull("No writability relay must remain", mChannel.pipeline().get(WritabilityRelayHandler.class));
 
         Future<Void> next = mHandler.closeTarget(ctx);
         assertTrue("No target must produce an already completed cleanup", next.isDone());

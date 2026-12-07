@@ -27,6 +27,17 @@ public class WsProxyWsToRaw extends SimpleChannelInboundHandler<BinaryWebSocketF
         sLogger.trace("WsToRaw forward msg:{}", msg.content().readableBytes());
         ReferenceCountUtil.retain(msg);
         mOutput.writeAndFlush(msg.content());
+
+        if (!mOutput.isWritable()) {
+            sLogger.trace("Target not writable, pause reading {}", ctx.channel());
+            ctx.channel().config().setAutoRead(false);
+
+            // The destination may become writable between the check and the pause, and the
+            // writability event would then be lost. Re-check to close the race.
+            if (mOutput.isWritable()) {
+                ctx.channel().config().setAutoRead(true);
+            }
+        }
     }
 
     @Override // SimpleChannelInboundHandler

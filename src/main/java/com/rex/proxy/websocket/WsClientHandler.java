@@ -93,8 +93,12 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
             }
             ctx.channel().attr(ATTR_ESTABLISHED).set(true);
             //ctx.pipeline().addLast(new LoggingHandler(LogLevel.DEBUG)); // Print relayed data
+            // Resume the local side when the WebSocket becomes writable again
+            ctx.pipeline().addLast(new WritabilityRelayHandler(mSocksChannel));
             ctx.pipeline().addLast(new WsProxyWsToRaw(mSocksChannel));
+            // Resume the WebSocket when the local side becomes writable again
             mSocksChannel.pipeline().addLast(new WsProxyRawToWs(ctx.channel()));
+            mSocksChannel.pipeline().addLast(new WritabilityRelayHandler(ctx.channel()));
 
             // XXX: Fire event on pipeline, make sure deliver to all the handlers
             ctx.pipeline().fireUserEventTriggered(WslLocal.RemoteStateEvent.REMOTE_READY);
