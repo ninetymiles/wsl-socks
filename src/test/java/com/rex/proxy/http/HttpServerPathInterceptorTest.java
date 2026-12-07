@@ -7,6 +7,9 @@ import com.rex.proxy.websocket.WebSocketChannelPoolManager;
 import com.rex.proxy.websocket.control.ControlMessage;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.ChannelPromise;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.channel.nio.NioEventLoopGroup;
@@ -20,8 +23,11 @@ import org.mockito.ArgumentCaptor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.ServerSocket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -52,6 +58,7 @@ public class HttpServerPathInterceptorTest {
         FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.CONNECT, url);
         sLogger.trace("Send request to proxy server");
         channel.writeInbound(request);
+        assertEquals(0, request.refCnt());
         verify(listener, timeout(3000)).onOpen(any());
 
         sLogger.trace("Read response from proxy server");
@@ -104,6 +111,43 @@ public class HttpServerPathInterceptorTest {
 
         // Shutdown everything
         echo.stop();
+    }
+
+    @Test
+    public void testConnectFailureUsesCapturedValues() throws Exception {
+        int closedPort;
+        try (ServerSocket socket = new ServerSocket(0)) {
+            closedPort = socket.getLocalPort();
+        }
+
+        WslLocal.Configuration config = new WslLocal.Configuration();
+        EventLoopGroup group = new NioEventLoopGroup();
+        CountDownLatch responseWritten = new CountDownLatch(1);
+        EmbeddedChannel channel = new EmbeddedChannel();
+        try {
+            channel.pipeline()
+                    .addLast(new ChannelOutboundHandlerAdapter() {
+                        @Override
+                        public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+                            // Count down after the write is recorded, so readOutbound() cannot race it
+                            ctx.write(msg, promise).addListener(future -> responseWritten.countDown());
+                        }
+                    })
+                    .addLast(new HttpServerPathInterceptor(config).group(group));
+
+            FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.CONNECT,
+                    "127.0.0.1:" + closedPort);
+            sLogger.trace("Send request to unreachable target");
+            channel.writeInbound(request);
+            assertEquals(0, request.refCnt());
+
+            assertTrue("No response written by the failure branch", responseWritten.await(3, TimeUnit.SECONDS));
+            FullHttpResponse response = channel.readOutbound();
+            assertEquals(406, response.status().code());
+        } finally {
+            channel.close();
+            group.shutdownGracefully();
+        }
     }
 
     @Test

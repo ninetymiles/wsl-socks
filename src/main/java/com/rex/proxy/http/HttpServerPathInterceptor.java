@@ -86,6 +86,11 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
             }
         }
 
+        // Capture immutable values before the async connect. The request itself is
+        // released by SimpleChannelInboundHandler as soon as this method returns.
+        final HttpVersion protocolVersion = request.protocolVersion();
+        final String uri = request.uri();
+
         try {
             InetSocketAddress address;
             if (mConfig.proxyUri != null) {
@@ -110,8 +115,8 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
                     sLogger.trace("evt:{} remoteCtx:{}", evt, remoteCtx);
                     switch (evt) {
                     case REMOTE_READY:
-                        sLogger.info("Tunnel established {}", request.uri());
-                        ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.OK));
+                        sLogger.info("Tunnel established {}", uri);
+                        ctx.writeAndFlush(new DefaultFullHttpResponse(protocolVersion, HttpResponseStatus.OK));
                         if (ctx.pipeline().get(HttpServerCodec.class) != null) {
                             ctx.pipeline().remove(HttpServerCodec.class);
                         }
@@ -124,7 +129,7 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
                         //sLogger.trace("FINAL Remote ch:{} pipeline:{}", remoteCtx.channel(), remoteCtx.pipeline());
                         break;
                     case REMOTE_FAILED:
-                        ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.NOT_ACCEPTABLE))
+                        ctx.writeAndFlush(new DefaultFullHttpResponse(protocolVersion, HttpResponseStatus.NOT_ACCEPTABLE))
                                 .addListener(ChannelFutureListener.CLOSE);
                         break;
                     default:
@@ -161,13 +166,12 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
                                 } else {
                                     sLogger.warn("Connect failed {} - {}", address, future.cause() == null ? "null" : future.cause().getClass().getSimpleName());
                                     sLogger.debug("Connect failed {}", address, future.cause());
-                                    ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.NOT_ACCEPTABLE))
+                                    ctx.writeAndFlush(new DefaultFullHttpResponse(protocolVersion, HttpResponseStatus.NOT_ACCEPTABLE))
                                             .addListener(ChannelFutureListener.CLOSE);
                                 }
                             }
                         });
             }
-            request.retain(); // Increase reference count, avoid recycle before bootstrap connect completed
         } catch (Exception ex) {
             sLogger.warn("Not-acceptable <{}:{}> from {} - {}", addr, port, ctx.channel().remoteAddress(), ex.getMessage());
             ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.NOT_ACCEPTABLE))
