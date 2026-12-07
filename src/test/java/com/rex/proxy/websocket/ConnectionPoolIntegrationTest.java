@@ -1,9 +1,12 @@
 package com.rex.proxy.websocket;
 
+import com.google.gson.Gson;
 import com.rex.proxy.WslLocal;
 import com.rex.proxy.WslServer;
 import com.rex.proxy.utils.EchoServer;
+import com.rex.proxy.websocket.control.ControlMessage;
 import com.rex.proxy.websocket.control.WsProxyControlCodec;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
@@ -15,6 +18,7 @@ import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
+import okio.ByteString;
 import org.jetbrains.annotations.NotNull;
 import org.junit.After;
 import org.junit.Before;
@@ -30,6 +34,10 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -353,6 +361,235 @@ public class ConnectionPoolIntegrationTest {
         } finally {
             local.stop();
             server.close();
+        }
+    }
+
+    @Test
+    public void testLocalCloseStopsForwardingBeforeDisconnect() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+
+        final Gson gson = new Gson();
+        final List<String> events = Collections.synchronizedList(new ArrayList<>());
+        final CountDownLatch disconnected = new CountDownLatch(1);
+        WebSocketListener listener = new WebSocketListener() {
+            @Override
+            public void onOpen(@NotNull WebSocket webSocket, @NotNull Response response) {
+            }
+
+            @Override
+            public void onMessage(@NotNull WebSocket webSocket, @NotNull String text) {
+                ControlMessage msg = gson.fromJson(text, ControlMessage.class);
+                if ("request".equals(msg.type) && "connect".equals(msg.action)) {
+                    events.add("connect");
+                    webSocket.send("{\"type\":\"response\",\"action\":\"success\",\"generation\":1}");
+                } else if ("request".equals(msg.type) && "disconnect".equals(msg.action)) {
+                    events.add("disconnect");
+                    disconnected.countDown();
+                }
+            }
+
+            @Override
+            public void onMessage(@NotNull WebSocket webSocket, @NotNull ByteString bytes) {
+                events.add("data:" + bytes.utf8());
+            }
+        };
+        server.enqueue(new MockResponse()
+                .withWebSocketUpgrade(listener)
+                .setHeader("Sec-WebSocket-Protocol", WsProxyProtocol.SUB_PROTOCOL));
+
+        WslLocal.Configuration config = new WslLocal.Configuration();
+        config.bindAddress = "127.0.0.1";
+        config.bindPort = 0;
+        config.proxyUri = new URI("ws://127.0.0.1:" + server.getPort() + "/");
+        config.poolMaxConnections = 1;
+        WslLocal local = new WslLocal().config(config).start();
+
+        try {
+            Channel pooled = poolManager.acquire().get(10, TimeUnit.SECONDS);
+            poolManager.release(pooled);
+
+            EmbeddedChannel localChannel = new EmbeddedChannel(new ChannelInboundHandlerAdapter());
+            final CountDownLatch ready = new CountDownLatch(1);
+            Supplier<SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>> factory =
+                    () -> new SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>() {
+                        @Override
+                        protected void eventReceived(ChannelHandlerContext ctx, WslLocal.RemoteStateEvent evt) {
+                            if (evt == WslLocal.RemoteStateEvent.REMOTE_READY) {
+                                ready.countDown();
+                            }
+                        }
+                    };
+            PooledWebSocketConnector.connect("127.0.0.1", 1, localChannel.pipeline().firstContext(), factory);
+            assertTrue("Tunnel should establish on the pooled connection", ready.await(10, TimeUnit.SECONDS));
+            assertNotNull("The local pipeline must forward data", localChannel.pipeline().get(WsProxyRawToWs.class));
+
+            localChannel.writeInbound(Unpooled.copiedBuffer("tail", StandardCharsets.UTF_8));
+            localChannel.close();
+
+            assertTrue("disconnect must follow the local close", disconnected.await(5, TimeUnit.SECONDS));
+            assertNull("RawToWs must be removed on local close",
+                    localChannel.pipeline().get(WsProxyRawToWs.class));
+            assertEquals("Data must be forwarded before disconnect",
+                    Arrays.asList("connect", "data:tail", "disconnect"), new ArrayList<>(events));
+        } finally {
+            local.stop();
+            server.close();
+        }
+    }
+
+    @Test
+    public void testTargetResidualDataDoesNotReachNextTunnel() throws Exception {
+        // Target A writes its final payload and closes, the client releases the tunnel,
+        // then a new tunnel B is built on the same pooled WebSocket
+        final ServerSocket targetA = new ServerSocket(0);
+        Thread acceptor = new Thread(() -> {
+            try (Socket socket = targetA.accept()) {
+                socket.getOutputStream().write("A-MARK".getBytes(StandardCharsets.UTF_8));
+                socket.getOutputStream().flush();
+            } catch (IOException ignored) {
+                // Closed by the test
+            }
+        });
+        acceptor.setDaemon(true);
+        acceptor.start();
+
+        EchoServer echoServerB = new EchoServer().start();
+        WslServer server = new WslServer()
+                .config(new WslServer.Configuration("127.0.0.1", 0))
+                .start();
+        WslLocal.Configuration config = new WslLocal.Configuration();
+        config.bindAddress = "127.0.0.1";
+        config.bindPort = 0;
+        config.proxyUri = new URI("ws://127.0.0.1:" + server.port() + "/");
+        config.poolMaxConnections = 1;
+        WslLocal local = new WslLocal().config(config).start();
+
+        try {
+            Channel pooled = poolManager.acquire().get(10, TimeUnit.SECONDS);
+            poolManager.release(pooled);
+
+            assertEquals("Residual data must reach its own tunnel",
+                    "A-MARK", socksReadUntilEof(local.port(), "127.0.0.1", targetA.getLocalPort()));
+            // Equal payload length, a leaked frame would be read instead of B-ONLY
+            socksEcho(local.port(), "127.0.0.1", echoServerB.port(), "B-ONLY");
+        } finally {
+            local.stop();
+            server.stop();
+            echoServerB.stop();
+            targetA.close();
+        }
+    }
+
+    @Test
+    public void testLocalResidualDataDoesNotReachNextTarget() throws Exception {
+        RecordingTracker trackerA = new RecordingTracker();
+        EchoServer echoServerA = new EchoServer().setChildListener(trackerA).start();
+        RecordingTracker trackerB = new RecordingTracker();
+        EchoServer echoServerB = new EchoServer().setChildListener(trackerB).start();
+        WslServer server = new WslServer()
+                .config(new WslServer.Configuration("127.0.0.1", 0))
+                .start();
+        WslLocal.Configuration config = new WslLocal.Configuration();
+        config.bindAddress = "127.0.0.1";
+        config.bindPort = 0;
+        config.proxyUri = new URI("ws://127.0.0.1:" + server.port() + "/");
+        config.poolMaxConnections = 1;
+        WslLocal local = new WslLocal().config(config).start();
+
+        try {
+            Channel pooled = poolManager.acquire().get(10, TimeUnit.SECONDS);
+            poolManager.release(pooled);
+
+            socksSendAndClose(local.port(), "127.0.0.1", echoServerA.port(), "A-TAIL");
+            assertTrue("Target A must receive the data before the local close",
+                    trackerA.awaitData("A-TAIL", 5000));
+
+            socksEcho(local.port(), "127.0.0.1", echoServerB.port(), "B-ONLY");
+            assertFalse("Residual data of A must not reach target B",
+                    trackerB.received().contains("A-TAIL"));
+            assertTrue("Target B must receive its own data", trackerB.received().contains("B-ONLY"));
+        } finally {
+            local.stop();
+            server.stop();
+            echoServerA.stop();
+            echoServerB.stop();
+        }
+    }
+
+    private void socksSendAndClose(int proxyPort, String host, int targetPort, String payload) throws Exception {
+        Socket client = new Socket();
+        try {
+            client.connect(new InetSocketAddress("127.0.0.1", proxyPort), 3000);
+            client.setSoTimeout(5000);
+            DataOutputStream out = new DataOutputStream(client.getOutputStream());
+            DataInputStream in = new DataInputStream(client.getInputStream());
+
+            out.write(new byte[] { 0x05, 0x01, 0x00 });
+            assertEquals(0x05, in.readUnsignedByte());
+            assertEquals(0x00, in.readUnsignedByte());
+
+            out.writeByte(0x05);
+            out.writeByte(0x01);
+            out.writeByte(0x00);
+            out.writeByte(0x01);
+            out.write(InetAddress.getByName(host).getAddress());
+            out.writeShort(targetPort);
+
+            byte[] response = new byte[10];
+            in.readFully(response);
+            assertEquals(0x00, response[1]);
+
+            out.write(payload.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        } finally {
+            client.close();
+        }
+    }
+
+    /**
+     * Records the bytes received by each target connection
+     */
+    private static final class RecordingTracker implements EchoServer.ChildListener {
+        private final StringBuilder received = new StringBuilder();
+
+        @Override
+        public void onOpen(Channel ch) {
+        }
+
+        @Override
+        public void onRead(Channel ch, Object msg) {
+            if (msg instanceof io.netty.buffer.ByteBuf) {
+                io.netty.buffer.ByteBuf data = (io.netty.buffer.ByteBuf) msg;
+                synchronized (received) {
+                    received.append(data.toString(StandardCharsets.UTF_8));
+                }
+            }
+        }
+
+        @Override
+        public void onWrite(Channel ch, Object msg) {
+        }
+
+        @Override
+        public void onClosed(Channel ch) {
+        }
+
+        String received() {
+            synchronized (received) {
+                return received.toString();
+            }
+        }
+
+        boolean awaitData(String payload, long millis) throws InterruptedException {
+            long deadline = System.currentTimeMillis() + millis;
+            while (System.currentTimeMillis() < deadline) {
+                if (received().contains(payload)) {
+                    return true;
+                }
+                Thread.sleep(20);
+            }
+            return received().contains(payload);
         }
     }
 

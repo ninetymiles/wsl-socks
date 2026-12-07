@@ -331,7 +331,7 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 ### Requirement: 数据面转发
 
-隧道内的目标流量 SHALL 以 WebSocket 二进制帧承载，单帧负载上限 65535 字节，超出部分 SHALL 拆分。WebSocket 连接关闭时，服务端 SHALL 关闭当前目标连接并移除转发状态。同一 WebSocket 被复用于新目标前，服务端 SHALL 关闭上一个目标连接并停止其数据写入。目标正常关闭时，服务端 SHALL 通过 `closed` 事件通知客户端。
+隧道内的目标流量 SHALL 以 WebSocket 二进制帧承载，单帧负载上限 65535 字节，超出部分 SHALL 拆分。WebSocket 连接关闭时，服务端 SHALL 关闭当前目标连接并移除转发状态。同一 WebSocket 被复用于新目标前，服务端 SHALL 关闭上一个目标连接并停止其数据写入。目标正常关闭时，服务端 SHALL 通过 `closed` 事件通知客户端。当客户端与服务端均支持本规范时，旧隧道的残留数据 MUST NOT 进入新隧道。
 
 #### Scenario: 大块数据拆分
 
@@ -352,13 +352,21 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 #### Scenario: 同一连接上再次建链
 
 - **WHEN** 一条已被复用的 WebSocket 连接收到新的 `connect` 请求
-- **THEN** 服务端先关闭并清理上一个目标连接及其转发 handler，再处理新的建链请求
+- **THEN** 服务端先关闭并清理上一个目标连接及其转发 handler
+- **AND** 在旧目标转发 handler 移除完成之前，服务端 SHALL NOT 为新连接挂载数据 handler 或回复 `success`
 
 #### Scenario: 复用期间旧隧道串流
 
 - **WHEN** 客户端释放隧道 A 并在同一 WebSocket 连接上建立隧道 B
-- **THEN** 系统 SHALL 尽力避免隧道 A 的残留数据写入隧道 B
-- **AND** 当前实现存在单帧级残余窗口，不能严格保证 MUST NOT（见 design.md 的 Known gaps）
+- **THEN** 客户端 SHALL 在发送 `disconnect` 之前停止隧道 A 的本地 → WebSocket 写入
+- **AND** 服务端 SHALL 在发送隧道 B 的 `success` 之前完成隧道 A 的目标转发 handler 移除
+- **AND** 隧道 A 的残留数据 MUST NOT 写入隧道 B 的本地连接或目标连接
+
+#### Scenario: 混跑旧服务端
+
+- **WHEN** 新客户端连接到不支持 `disconnect` 或不支持复用隔离的旧服务端
+- **THEN** 本规范不承诺复用期间不串流
+- **AND** 客户端 SHOULD 避免在该组合下复用连接，或在释放时关闭 WebSocket
 
 #### Scenario: 目标连接空闲超时兜底
 

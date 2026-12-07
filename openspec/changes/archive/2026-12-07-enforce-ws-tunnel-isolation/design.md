@@ -10,6 +10,15 @@
 - 服务端 [closeTarget](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L237-L256) 把旧目标 handler 的移除调度到目标事件循环，但 [handleConnect](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L82-L181) 不等它完成。
 - G1（`closed`）与 G14（`failure` 保留 WS）已归档，当前 `WsProxyControlHandler` 已含 `closed`/`failure`/generation 分支；本变更只叠加复用屏障。
 
+### 为什么现状不满足“停止其数据写入”
+
+现行 spec 的数据面要求写有“同一 WebSocket 被复用于新目标前，服务端 SHALL 关闭上一个目标连接并停止其数据写入”。当前实现只做到“开始关闭”，没有做到“停止写入后再切换”，两个方向各有一个残余窗口：
+
+- 客户端方向：`onLocalClosed` 未移除本地 pipeline 中的 `WsProxyRawToWs`。该 handler 在本地事件循环中排队中的读回仍可在 `disconnect` 之后执行 `mOutput.writeAndFlush(...)`；该写入被追加到 WS 事件循环队列尾部，可能排在 `connect B` 之后。`release0` 只清理 WS 侧 codec 之后的 handler，发现不了本地侧的残留 handler，连接仍会入池并被 B 复用。
+- 服务端方向：`closeTarget` 对旧目标 `WsProxyRawToWs` 的移除与目标关闭是 `target.eventLoop().execute(...)` 异步调度；`handleConnect` 只校验 generation，不等该任务完成就挂载 `WsProxyWsToRaw(B)` 并回复 `success`。旧目标移除前已执行的读回调，其写入会排在 `success B` 之后到达客户端，被已挂载的 B handler 写进 B 的本地连接。
+
+两处都表现为“不报错、不关连接，但对端读到别人的字节”，即 G6 记录的残余窗口。本变更用 D2 的客户端停写屏障与 D3 的服务端清理 future，把上述要求落实为可验证的顺序约束。
+
 ## Goals / Non-Goals
 
 **Goals:**

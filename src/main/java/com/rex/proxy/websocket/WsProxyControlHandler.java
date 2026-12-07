@@ -11,6 +11,8 @@ import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.AttributeKey;
+import io.netty.util.concurrent.Future;
+import io.netty.util.concurrent.Promise;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -34,6 +36,9 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
 
     // Current target connection of this WebSocket tunnel, null when no target is active
     private static final AttributeKey<Channel> ATTR_TARGET = AttributeKey.valueOf("ws.target");
+
+    // Pending cleanup of the previous target, the next connect waits for it before attaching
+    private static final AttributeKey<Future<Void>> ATTR_TARGET_CLEANUP = AttributeKey.valueOf("ws.target.cleanup");
 
     // Monotonic per-WebSocket generation, used to invalidate late connect responses
     private static final AttributeKey<AtomicInteger> ATTR_GENERATION = AttributeKey.valueOf("ws.generation");
@@ -109,7 +114,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
 
         // A WebSocket may be reused for another target. Close the previous target and
         // invalidate any in-flight connect before starting a new one.
-        closeTarget(ctx);
+        final Future<Void> cleanup = closeTarget(ctx);
         final int gen = generation(ctx).incrementAndGet();
 
         new Bootstrap()
@@ -152,8 +157,9 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                             return;
                         }
 
-                        // Switch back to the WebSocket event loop before mutating its pipeline
-                        ctx.channel().eventLoop().execute(new Runnable() {
+                        // Attach and reply only after the previous target stopped forwarding,
+                        // otherwise its residual frames could enter this new tunnel
+                        cleanup.addListener(cf -> ctx.channel().eventLoop().execute(new Runnable() {
                             @Override
                             public void run() {
                                 // Generation changed or channel is gone, the target must not be attached
@@ -172,7 +178,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                                 ctx.writeAndFlush(resp);
                                 sLogger.debug("proxy connect {}:{} success, remote={}", msg.address, msg.port, target.remoteAddress());
                             }
-                        });
+                        }));
                     }
                 });
     }
@@ -230,26 +236,47 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
     /**
      * Close the current target connection and remove its forwarding handlers.
      * Also invalidates the current generation so a late connect response is dropped.
+     *
+     * @return cleanup of the previous target, completed after its RawToWs handler is removed
      */
-    private void closeTarget(ChannelHandlerContext ctx) {
+    Future<Void> closeTarget(ChannelHandlerContext ctx) {
         generation(ctx).incrementAndGet();
 
         final Channel target = ctx.channel().attr(ATTR_TARGET).getAndSet(null);
-        if (target != null) {
-            target.eventLoop().execute(new Runnable() {
-                @Override
-                public void run() {
-                    if (target.pipeline().get(WsProxyRawToWs.class) != null) {
-                        target.pipeline().remove(WsProxyRawToWs.class);
-                    }
-                    target.close();
-                }
-            });
-        }
-
         if (ctx.pipeline().get(WsProxyWsToRaw.class) != null) {
             ctx.pipeline().remove(WsProxyWsToRaw.class);
         }
+
+        final Future<Void> pending = ctx.channel().attr(ATTR_TARGET_CLEANUP).get();
+        if (target == null) {
+            // A previous cleanup may still be running, the next connect must wait for it too
+            return pending != null ? pending : ctx.executor().newSucceededFuture(null);
+        }
+
+        final Promise<Void> cleanup = ctx.executor().newPromise();
+        ctx.channel().attr(ATTR_TARGET_CLEANUP).set(cleanup);
+        cleanup.addListener(future -> {
+            if (ctx.channel().attr(ATTR_TARGET_CLEANUP).get() == cleanup) {
+                ctx.channel().attr(ATTR_TARGET_CLEANUP).set(null);
+            }
+        });
+
+        target.eventLoop().execute(() -> {
+            try {
+                if (target.pipeline().get(WsProxyRawToWs.class) != null) {
+                    target.pipeline().remove(WsProxyRawToWs.class);
+                }
+                target.close();
+            } catch (Exception ex) {
+                sLogger.debug("Failed to clean target {}", target);
+                sLogger.debug("Failed to clean target", ex);
+            } finally {
+                // Complete even when the removal fails, a connect barrier must never hang
+                cleanup.trySuccess(null);
+            }
+        });
+
+        return cleanup;
     }
 
     /**

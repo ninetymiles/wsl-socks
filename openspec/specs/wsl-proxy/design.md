@@ -162,7 +162,7 @@ WslLocal 入站
 4. 收到 `success` 后记录其 `generation`，挂载 `WsProxyWsToRaw`（WS → 本地）与 `WsProxyRawToWs`（本地 → WS），fire `REMOTE_READY`；`WsClientHandler` 保留在管线中处理隧道事件。
 5. 收到 `generation` 与当前隧道一致的 `closed`：关闭本地连接，随后走本地关闭路径发送 `disconnect` 并归还池；`generation` 不匹配的迟到事件忽略。
 6. 本地关闭时：
-   - 已建链成功：发送 `disconnect`，写成功后调用池 `release`。
+   - 已建链成功：先在本地事件循环移除 `WsProxyRawToWs` 停止本地 → WS 写入，再发送 `disconnect`，写成功后调用池 `release`。
    - 未建链成功：直接关闭 WebSocket，不入池。
 7. 复用连接在 10 秒内没有 `connect` 响应：关闭该连接，重试一次新建连接；仍失败则上报 `REMOTE_FAILED`。
 8. 装配失败或 acquire 失败：向入站上报 `REMOTE_FAILED`，关闭/回收通道。
@@ -184,21 +184,22 @@ WslLocal 入站
 
 目标生命周期：
 
-1. 收到 `connect`：先校验授权（已授权则跳过）；然后 `closeTarget` 关闭上一个目标并递增 generation；再发起目标 `Bootstrap`。
-2. 目标连接成功：在 WebSocket 事件循环校验 generation 与双方 active，挂载 `WsProxyWsToRaw`，保存 `ATTR_TARGET`，回复携带 generation 的 `success`。
+1. 收到 `connect`：先校验授权（已授权则跳过）；然后 `closeTarget` 关闭上一个目标、递增 generation，并取得旧目标清理 future；再发起目标 `Bootstrap`。
+2. 目标连接成功：等待“旧目标清理完成 + generation 未变 + 双方 active”后，才在 WebSocket 事件循环挂载 `WsProxyWsToRaw`、保存 `ATTR_TARGET`，回复携带 generation 的 `success`。旧目标清理完成前不回复 `success`。
 3. 目标连接失败：回复 `failure` 并关闭 WebSocket。
 4. 收到 `disconnect`：`closeTarget`，保留 WebSocket 与授权。
 5. WebSocket `channelInactive`：`closeTarget`。
 6. 目标通道空闲 900 秒：`IdleStateHandler` 关闭目标；WebSocket 保持。
 7. 目标正常关闭：`onTargetClosed` 仅在 generation 未变且仍是当前目标时移除 WS 侧转发 handler、清空 `ATTR_TARGET`，并发送携带该 generation 的 `closed`；WebSocket 与授权状态保留。由 `disconnect`、新 `connect`、WebSocket 关闭或 connect 失败导致的目标关闭不发送 `closed`。
 
-`closeTarget` 会移除目标侧的 `WsProxyRawToWs`、关闭目标、移除 WS 侧的 `WsProxyWsToRaw`，并递增 generation 使在途 connect 失效。
+`closeTarget` 返回旧目标的清理 future：在 WebSocket 事件循环移除 WS 侧 `WsProxyWsToRaw`、清空 `ATTR_TARGET`、递增 generation；在目标事件循环移除目标侧 `WsProxyRawToWs` 并关闭目标后完成 future。无目标时返回已完成 future；已有在途清理时复用同一 future；目标事件循环上的清理即使移除失败也必须完成，避免屏障悬挂。
 
 ## Data Plane
 
 - 控制消息使用文本帧；业务数据使用二进制帧，两者由 `WsProxyControlCodec` 与 `WsProxyWsToRaw` 的泛型类型自然分流。
 - `WsProxyRawToWs` 按 65535 字节拆分；`WsProxyWsToRaw` 把帧内容写回 TCP。
 - 数据面没有 tunnel id、消息边界或 EOF 标记；一条 WebSocket 同一时刻只有一个目标。
+- 复用隔离依靠双侧顺序屏障：客户端在 `disconnect` 前停止本地 → WS 写入，服务端在旧目标清理完成前不回复 `success`；不新增线上消息，旧客户端 + 新服务端天然不复用。
 - 没有显式背压：不检查 `isWritable()`，也不暂停 `autoRead`；慢对端会把数据堆在 Netty outbound buffer。
 - 异常路径：`WsProxyRawToWs` 在目标异常时移除自身与 WS 侧 handler；`WsProxyWsToRaw` 在 WS 异常时关闭目标。
 
@@ -206,7 +207,7 @@ WslLocal 入站
 
 | 触发 | 本地连接 | 客户端 WS | 服务端 WS | 目标连接 |
 |---|---|---|---|---|
-| 本地关闭（已建链） | 关 | 发 `disconnect` 后归还池 | 保持 | 服务端关闭 |
+| 本地关闭（已建链） | 关 | 先移除 `WsProxyRawToWs` 停写，再发 `disconnect`，写成功后归还池 | 保持 | 旧目标清理完成后才允许下一个 `success` |
 | 本地关闭（建链前） | 关 | 关，不入池 | 关 | generation 保护，晚到目标被关闭 |
 | 客户端 WS 关闭 | 关 | 关 | TCP 关 | `channelInactive` → 关闭 |
 | 服务端 WS 关闭 | 客户端 listener 关闭 | 关 | 关 | `channelInactive` → 关闭 |
@@ -268,7 +269,7 @@ WslLocal 入站
 | G2 | P2 | 等待 `hello`/`authorized` 的计时为固定 10 秒常量，有意不提供配置 | [WsChannelAuthenticator.scheduleTimeout](/src/main/java/com/rex/proxy/websocket/WsChannelAuthenticator.java#L147-L161) | 超时已能快速失败；需要调整时修改常量并发布新版本 |
 | G4 | P0 | 已解决：`wss` 未配置 `proxyCertVerify` 时默认按 `true` 校验证书，不再拆箱 NPE | [PooledWsClientInitializer](/src/main/java/com/rex/proxy/websocket/PooledWsClientInitializer.java#L49-L54) | 由 `fix-wss-cert-verify-npe` 落地 |
 | G5 | P1 | 目标空闲 900 秒硬编码，且静默关闭合法长连接 | [TARGET_IDLE_SECONDS](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L42) | SSH/IMAP 等空闲长连接被关闭；客户端现可收到 `closed` 通知 |
-| G6 | P1 | 数据面无 tunnel id/无 drain，复用串流只能尽力避免 | [RawToWs](/src/main/java/com/rex/proxy/websocket/WsProxyRawToWs.java#L28-L38)、[design 历史结论](/openspec/changes/archive/2026-12-05-fix-ws-pool-handler-lifecycle/design.md#L131) | 旧隧道最后若干帧可能写入新隧道 |
+| G6 | P1 | 已解决：复用隔离由客户端停写屏障与服务端清理 barrier 保证，新客户端 + 新服务端下旧隧道残留数据不进入新隧道 | [onLocalClosed](/src/main/java/com/rex/proxy/websocket/PooledWebSocketConnector.java#L136-L166)、[closeTarget](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L236-L280)、[handleConnect](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L79-L184) | 由 `enforce-ws-tunnel-isolation` 落地；旧客户端 + 新服务端天然不复用，新客户端 + 旧服务端不承诺 |
 | G7 | P1 | 不实现“未读入站数据”检查：Netty 没有可靠的未读字节 API | [release0](/src/main/java/com/rex/proxy/websocket/WebSocketChannelPoolManager.java#L203-L240) | 不单独开变更；spec 不承诺该检查，隔离由 G6 屏障 + handler 边界 + active 保证 |
 | G8 | P1 | 池为全局单例，`mPool`/`mConfig` 非 volatile | [acquire](/src/main/java/com/rex/proxy/websocket/WebSocketChannelPoolManager.java#L148-L191) | 多实例/跨线程 init 与 acquire 存在可见性与互相 shutdown 风险 |
 | G9 | P1 | Tunnel 的 `mFinished`/`mLocalClosed`/`mWsChannel` 跨事件循环无同步 | [Tunnel](/src/main/java/com/rex/proxy/websocket/PooledWebSocketConnector.java#L56-L60) | 本地关闭与超时并发时可能重复动作 |

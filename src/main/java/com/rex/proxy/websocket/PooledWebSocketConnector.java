@@ -144,6 +144,11 @@ public class PooledWebSocketConnector {
 
             Channel wsChannel = mWsChannel;
             if (Boolean.TRUE.equals(wsChannel.attr(WsClientHandler.ATTR_ESTABLISHED).get()) && wsChannel.isActive()) {
+                // Stop forwarding local reads before sending disconnect. A read that is already
+                // queued in the local event loop would otherwise be written to a WebSocket that
+                // the next tunnel may already have acquired.
+                removeRawToWs();
+
                 // The tunnel is alive, release the target first, then return the connection to the pool
                 ControlMessage msg = new ControlMessage();
                 msg.type = "request";
@@ -203,6 +208,20 @@ public class PooledWebSocketConnector {
             // The tunnel no longer owns the connection, do not let a later close close the local side
             removeWsCloseListener(wsChannel);
             WebSocketChannelPoolManager.getInstance().release(wsChannel);
+        }
+
+        /**
+         * Remove the local to WebSocket forwarding handler.
+         * The local pipeline may already be destroyed, disconnect and release must still proceed.
+         */
+        private void removeRawToWs() {
+            try {
+                if (mLocalCtx.pipeline().get(WsProxyRawToWs.class) != null) {
+                    mLocalCtx.pipeline().remove(WsProxyRawToWs.class);
+                }
+            } catch (Exception ex) {
+                sLogger.debug("Failed to remove {} - {}", WsProxyRawToWs.class.getSimpleName(), ex.toString());
+            }
         }
 
         private void removeWsCloseListener(Channel wsChannel) {
