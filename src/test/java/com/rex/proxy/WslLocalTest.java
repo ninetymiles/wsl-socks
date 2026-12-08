@@ -2,13 +2,16 @@ package com.rex.proxy;
 
 import com.google.gson.Gson;
 import com.rex.proxy.utils.EchoServer;
+import com.rex.proxy.utils.TestPorts;
 import com.rex.proxy.websocket.WsProxyProtocol;
 import com.rex.proxy.websocket.control.ControlMessage;
 import io.netty.handler.codec.socksx.v5.Socks5AddressType;
 import okhttp3.*;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.RecordedRequest;
 import okio.ByteString;
+import org.junit.After;
 import org.junit.Ignore;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
@@ -38,6 +41,23 @@ public class WslLocalTest {
     private static final Logger sLogger = LoggerFactory.getLogger(WslLocalTest.class);
 
     private static final Gson sGson = new Gson();
+
+    private static byte[] socks5ConnectRequest(int port) {
+        return new byte[] {
+                0x05, 0x01, 0x00, 0x01, 0x7f, 0x00, 0x00, 0x01,
+                (byte) ((port >> 8) & 0xff), (byte) (port & 0xff)
+        };
+    }
+
+    private Authenticator mPreviousAuthenticator;
+    private boolean mAuthenticatorChanged;
+
+    @After
+    public void tearDown() {
+        if (mAuthenticatorChanged) {
+            Authenticator.setDefault(mPreviousAuthenticator);
+        }
+    }
 
     // Test Socks5Server by URLConnection without auth
     @Test
@@ -119,7 +139,7 @@ public class WslLocalTest {
                 .start();
 
         String targetHost = "some_host";
-        int targetPort = 1234;
+        int targetPort = TestPorts.freePort();
 
         SocketAddress proxyAddr = new InetSocketAddress("127.0.0.1", proxy.port());
         Socket client = new Socket();
@@ -268,6 +288,8 @@ public class WslLocalTest {
 
     @Test
     public void testAuth() throws Exception {
+        mPreviousAuthenticator = Authenticator.getDefault();
+        mAuthenticatorChanged = true;
         MockWebServer server = new MockWebServer();
         server.enqueue(new MockResponse()
                 .setResponseCode(200)
@@ -348,7 +370,7 @@ public class WslLocalTest {
     @Test
     public void testServerClose() throws Exception {
         EchoServer server = new EchoServer()
-                .port(8007)
+                .port(0)
                 .start();
 
         WslLocal proxy = new WslLocal()
@@ -369,8 +391,8 @@ public class WslLocalTest {
         // Socks5InitialResponse NO_AUTH
         assertEquals(2, input.read(buffer, 0, 2)); // 05 00
 
-        // Socks5CommandRequest CONNECT 127.0.0.1:8007
-        output.write(new byte[] { 0x05, 0x01, 0x00, 0x01, 0x7f, 0x00, 0x00, 0x01, (byte) 0x1f, 0x47 });
+        // Socks5CommandRequest CONNECT 127.0.0.1:<echoServerPort>
+        output.write(socks5ConnectRequest(server.port()));
 
         // Socks5CommandResponse SUCCESS // TODO: Verify the ack
         assertEquals(10, input.read(buffer, 0, 10)); // 05 00 00 01 00 00 00 00 00 00
@@ -394,7 +416,7 @@ public class WslLocalTest {
         EchoServer.ChildListener listener = mock(EchoServer.ChildListener.class);
         EchoServer server = new EchoServer()
                 .setChildListener(listener)
-                .port(8007)
+                .port(0)
                 .start();
 
         WslLocal proxy = new WslLocal()
@@ -415,8 +437,8 @@ public class WslLocalTest {
         // Socks5InitialResponse NO_AUTH
         assertEquals(2, input.read(buffer, 0, 2)); // 05 00
 
-        // Socks5CommandRequest CONNECT 127.0.0.1:8007
-        output.write(new byte[] { 0x05, 0x01, 0x00, 0x01, 0x7f, 0x00, 0x00, 0x01, (byte) 0x1f, 0x47 });
+        // Socks5CommandRequest CONNECT 127.0.0.1:<echoServerPort>
+        output.write(socks5ConnectRequest(server.port()));
 
         // Socks5CommandResponse SUCCESS // TODO: Verify the ack
         assertEquals(10, input.read(buffer, 0, 10)); // 05 00 00 01 00 00 00 00 00 00
@@ -645,6 +667,44 @@ public class WslLocalTest {
         server.close();
     }
 
+    // Test works as socks proxy with large request data from client to target
+    @Test
+    public void testSocksProxyLargeRequest() throws Exception {
+        byte[] payload = new byte[65536 * 2];
+        for (int i = 0; i < payload.length; i++) {
+            payload[i] = (byte) (i % 251);
+        }
+
+        MockWebServer server = new MockWebServer();
+        server.enqueue(new MockResponse().setResponseCode(200).setBody("OK"));
+        server.start();
+
+        WslLocal local = new WslLocal()
+                .config(new WslLocal.Configuration(0))
+                .start();
+
+        OkHttpClient client = new OkHttpClient.Builder()
+                .proxy(new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", local.port())))
+                .build();
+
+        Request request = new Request.Builder()
+                .url(new URL("http://127.0.0.1:" + server.getPort()))
+                .post(RequestBody.create(payload, MediaType.get("application/octet-stream")))
+                .build();
+        Response response = client.newCall(request).execute();
+        assertTrue(response.isSuccessful());
+        assertEquals("OK", response.body().string());
+        response.close();
+
+        RecordedRequest recorded = server.takeRequest(5, TimeUnit.SECONDS);
+        assertNotNull("Mock server should receive the request", recorded);
+        assertArrayEquals(payload, recorded.getBody().readByteArray());
+
+        // Shutdown everything
+        local.stop();
+        server.close();
+    }
+
     // Test WsProxyLocal with real WsProxyServer by URLConnection without auth
     @Test
     public void testWsProxy() throws Exception {
@@ -688,7 +748,7 @@ public class WslLocalTest {
         server.enqueue(new MockResponse().setResponseCode(200).setBody("HelloWorld!"));
         server.start();
 
-        WslServer.Configuration remoteConfig = new WslServer.Configuration("127.0.0.1", 1234,
+        WslServer.Configuration remoteConfig = new WslServer.Configuration("127.0.0.1", 0,
                 ClassLoader.getSystemResource("test.cert.pem").getFile(),
                 ClassLoader.getSystemResource("test.key.p8.pem").getFile());
         WslServer remote = new WslServer()

@@ -6,6 +6,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.rex.proxy.utils.AllowAllHostnameVerifier;
 import com.rex.proxy.utils.EchoServer;
+import com.rex.proxy.utils.TestPorts;
 import com.rex.proxy.utils.X509TrustAllManager;
 import com.rex.proxy.websocket.WsProxyProtocol;
 import com.rex.proxy.websocket.control.ControlAuthBuilder;
@@ -104,10 +105,11 @@ public class WslServerTest {
 
     @Test
     public void testConfigPort() throws Exception {
-        final int port = 1234;
+        final int port = TestPorts.freePort();
         WslServer server = new WslServer()
                 .config(new WslServer.Configuration("127.0.0.1", port))
                 .start();
+        assertEquals(port, server.port());
 
         URLConnection conn = new URL("http://127.0.0.1:" + port + "/")
                 .openConnection();

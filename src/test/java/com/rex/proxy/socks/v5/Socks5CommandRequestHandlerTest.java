@@ -14,6 +14,8 @@ import org.slf4j.LoggerFactory;
 import java.net.DatagramSocket;
 import java.net.ServerSocket;
 import java.net.SocketException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
@@ -38,9 +40,8 @@ public class Socks5CommandRequestHandlerTest {
                 "127.0.0.1",
                 server.getPort()));
 
-        Thread.sleep(100);
-
-        DefaultSocks5CommandResponse response = channel.readOutbound();
+        DefaultSocks5CommandResponse response = awaitOutbound(channel, 5000);
+        assertNotNull(response);
         assertEquals(Socks5CommandStatus.SUCCESS, response.status());
 
         server.close();
@@ -57,9 +58,8 @@ public class Socks5CommandRequestHandlerTest {
                 "127.0.0.1",
                 7777));
 
-        Thread.sleep(100);
-
-        DefaultSocks5CommandResponse response = channel.readOutbound();
+        DefaultSocks5CommandResponse response = awaitOutbound(channel, 5000);
+        assertNotNull(response);
         assertEquals(Socks5CommandStatus.FAILURE, response.status());
     }
 
@@ -84,9 +84,8 @@ public class Socks5CommandRequestHandlerTest {
                 "0.0.0.0",
                 0));
 
-        Thread.sleep(100);
-
-        DefaultSocks5CommandResponse response = channel.readOutbound();
+        DefaultSocks5CommandResponse response = awaitOutbound(channel, 5000);
+        assertNotNull(response);
         assertEquals(Socks5CommandStatus.SUCCESS, response.status());
 
         SocketException expect = null;
@@ -112,9 +111,8 @@ public class Socks5CommandRequestHandlerTest {
                 "0.0.0.0",
                 0));
 
-        Thread.sleep(100);
-
-        DefaultSocks5CommandResponse response = channel.readOutbound();
+        DefaultSocks5CommandResponse response = awaitOutbound(channel, 5000);
+        assertNotNull(response);
         assertEquals(Socks5CommandStatus.SUCCESS, response.status());
         //mLogger.debug("response:{}", response);
 
@@ -141,23 +139,42 @@ public class Socks5CommandRequestHandlerTest {
                 Socks5AddressType.IPv4,
                 "0.0.0.0",
                 0));
-        Thread.sleep(500);
-
-        DefaultSocks5CommandResponse response = channel.readOutbound();
+        DefaultSocks5CommandResponse response = awaitOutbound(channel, 5000);
+        assertNotNull(response);
         //mLogger.debug("response={}", response);
         assertEquals(Socks5CommandStatus.SUCCESS, response.status());
 
         channel.close().sync();
-        Thread.sleep(1000); // Sleep a little bit, make sure the port free
 
-        // Check the port should be free
+        // Check the port becomes free once the abort released the UDP socket
         DatagramSocket socket = null;
-        try {
-            socket = new DatagramSocket(response.bndPort());
-        } catch (SocketException ex) {
-            // Failed to bind port will throw SocketException
-            mLogger.warn("Failed to bind port - {}", ex.getMessage());
+        long deadline = System.currentTimeMillis() + 5000;
+        while (socket == null && System.currentTimeMillis() < deadline) {
+            try {
+                socket = new DatagramSocket(response.bndPort());
+            } catch (SocketException ex) {
+                // Failed to bind port will throw SocketException
+                mLogger.warn("Failed to bind port - {}", ex.getMessage());
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+            }
         }
         assertNotNull(socket);
+        socket.close();
+    }
+
+    /**
+     * Poll the embedded channel outbound queue until a response is written or the deadline passes.
+     */
+    @SuppressWarnings("unchecked")
+    private static <T> T awaitOutbound(EmbeddedChannel channel, long timeoutMillis) {
+        long deadline = System.currentTimeMillis() + timeoutMillis;
+        while (System.currentTimeMillis() < deadline) {
+            Object msg = channel.readOutbound();
+            if (msg != null) {
+                return (T) msg;
+            }
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+        }
+        return null;
     }
 }

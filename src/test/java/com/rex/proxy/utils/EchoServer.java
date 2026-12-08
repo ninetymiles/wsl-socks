@@ -63,6 +63,34 @@ public final class EchoServer {
         return this;
     }
 
+    private String mCloseMarker;
+    private boolean mCloseAfterRead;
+    private long mResponseDelayMillis;
+
+    /**
+     * Write the marker bytes back, then close the child socket.
+     */
+    public EchoServer closeMarker(String marker) {
+        mCloseMarker = marker;
+        return this;
+    }
+
+    /**
+     * Close the child socket as soon as any data is received.
+     */
+    public EchoServer closeAfterRead() {
+        mCloseAfterRead = true;
+        return this;
+    }
+
+    /**
+     * Delay the echo response of every read by the given milliseconds.
+     */
+    public EchoServer responseDelayMillis(long millis) {
+        mResponseDelayMillis = millis;
+        return this;
+    }
+
     private final List<Channel> mChildChannelList = new ArrayList<>();
     private final ChannelFutureListener mChildCloseListener = new ChannelFutureListener() {
         @Override
@@ -127,7 +155,7 @@ public final class EchoServer {
                             }
                         }
                         p.addLast(new LoggingHandler(LogLevel.DEBUG));
-                        p.addLast(new EchoServerHandler(mChildListener));
+                        p.addLast(new EchoServerHandler(mChildListener, mResponseDelayMillis, mCloseMarker, mCloseAfterRead));
 
                         synchronized (mChildChannelList) {
                             mChildChannelList.add(ch);

@@ -41,6 +41,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
 
 import static org.junit.Assert.*;
@@ -247,17 +248,15 @@ public class ConnectionPoolIntegrationTest {
             // Prepare one known pooled connection so the first tunnel must reuse it
             Channel pooled = poolManager.acquire().get(10, TimeUnit.SECONDS);
             poolManager.release(pooled);
-            Thread.sleep(300);
+            awaitRelease(pooled);
 
             // Target writes then closes, the SOCKS client must receive the data and EOF
             assertEquals("bye", socksReadUntilEof(local.port(), "127.0.0.1", closeServer.getLocalPort()));
             assertTrue("Target should have been served", served.await(5, TimeUnit.SECONDS));
 
             // A target close must not close the WebSocket, it goes back to the pool
-            for (int i = 0; i < 20; i++) {
-                assertTrue("Target close must not close the pooled WebSocket", pooled.isActive());
-                Thread.sleep(50);
-            }
+            assertFalse("Target close must not close the pooled WebSocket",
+                    pooled.closeFuture().await(1, TimeUnit.SECONDS));
 
             // The same local proxy keeps serving through the pooled connection
             socksEcho(local.port(), "127.0.0.1", echoServer.port(), "after-closed-event");
@@ -341,7 +340,7 @@ public class ConnectionPoolIntegrationTest {
             // Make the pooled channel reused before the tunnel is built
             Channel pooled = poolManager.acquire().get(10, TimeUnit.SECONDS);
             poolManager.release(pooled);
-            Thread.sleep(500);
+            awaitRelease(pooled);
 
             EmbeddedChannel localChannel = new EmbeddedChannel(new ChannelInboundHandlerAdapter());
             final CountDownLatch ready = new CountDownLatch(1);
@@ -556,8 +555,9 @@ public class ConnectionPoolIntegrationTest {
             try {
                 socksHandshake(client, "127.0.0.1", payloadServer.getLocalPort());
 
-                // Stop consuming, the tunnel must apply backpressure instead of buffering forever
-                Thread.sleep(1500);
+                // Stop consuming and give the tunnel a bounded window to fill the pipe.
+                // There is no observable event for "backpressure applied", so this is a deliberate wait.
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1500));
 
                 DataInputStream in = new DataInputStream(client.getInputStream());
                 byte[] received = new byte[payload.length];
@@ -663,10 +663,18 @@ public class ConnectionPoolIntegrationTest {
                 if (received().contains(payload)) {
                     return true;
                 }
-                Thread.sleep(20);
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
             }
             return received().contains(payload);
         }
+    }
+
+    /**
+     * Wait until the asynchronous release task has run on the channel event loop.
+     */
+    private void awaitRelease(Channel channel) throws Exception {
+        channel.eventLoop().submit(() -> {
+        }).sync();
     }
 
     private void socksExpectFailure(int proxyPort, String host, int targetPort) throws Exception {

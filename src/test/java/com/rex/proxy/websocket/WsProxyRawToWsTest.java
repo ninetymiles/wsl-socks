@@ -78,6 +78,39 @@ public class WsProxyRawToWsTest {
     }
 
     @Test
+    public void testFrameLimitBoundary() {
+        assertFrameCount(65535, 65535, 1);
+        assertFrameCount(65536, 65535, 2);
+    }
+
+    private void assertFrameCount(int total, int expectedFirst, int expectedFrames) {
+        EmbeddedChannel inbound = new EmbeddedChannel();
+        EmbeddedChannel outbound = new EmbeddedChannel();
+        inbound.pipeline().addLast(new WsProxyRawToWs(outbound));
+
+        inbound.writeInbound(Unpooled.wrappedBuffer(new byte[total]));
+
+        int frames = 0;
+        int bytes = 0;
+        BinaryWebSocketFrame frame = outbound.readOutbound();
+        while (frame != null) {
+            frames++;
+            int size = frame.content().readableBytes();
+            if (frames == 1) {
+                assertEquals(expectedFirst, size);
+            }
+            bytes += size;
+            frame.release();
+            frame = outbound.readOutbound();
+        }
+        assertEquals(expectedFrames, frames);
+        assertEquals(total, bytes);
+
+        inbound.close();
+        outbound.close();
+    }
+
+    @Test
     public void testRefCount() throws Exception {
         EmbeddedChannel inbound = new EmbeddedChannel();
         EmbeddedChannel outbound = new EmbeddedChannel();

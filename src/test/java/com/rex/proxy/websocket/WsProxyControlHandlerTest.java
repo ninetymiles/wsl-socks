@@ -1,16 +1,12 @@
 package com.rex.proxy.websocket;
 
-import com.google.gson.Gson;
 import com.rex.proxy.WslServer;
 import com.rex.proxy.utils.EchoServer;
+import com.rex.proxy.utils.RecordingWebSocketClient;
 import com.rex.proxy.websocket.control.ControlMessage;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
-import okhttp3.Response;
-import okhttp3.WebSocket;
-import okhttp3.WebSocketListener;
 import okio.ByteString;
-import org.jetbrains.annotations.NotNull;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -22,9 +18,7 @@ import java.net.ServerSocket;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
@@ -34,7 +28,6 @@ import static org.junit.Assert.*;
  */
 public class WsProxyControlHandlerTest {
 
-    private final Gson mGson = new Gson();
     private final OkHttpClient mHttpClient = new OkHttpClient.Builder().build();
     private WslServer mServer;
 
@@ -56,13 +49,13 @@ public class WsProxyControlHandlerTest {
     public void testTargetClosedWithWebSocket() throws Exception {
         ChildTracker tracker = new ChildTracker();
         EchoServer echoServer = new EchoServer().setChildListener(tracker).start();
-        Client client = connect();
+        RecordingWebSocketClient client = connect();
         try {
             client.send(connectMessage("127.0.0.1", echoServer.port()));
             assertEquals("success", client.awaitResponse().action);
             assertTrue("Target should be connected", tracker.anyOpen.await(5, TimeUnit.SECONDS));
 
-            client.webSocket.close(1000, "done");
+            client.close(1000, "done");
             assertTrue("Target should be closed with the WebSocket", tracker.awaitEmpty(5000));
         } finally {
             echoServer.stop();
@@ -75,7 +68,7 @@ public class WsProxyControlHandlerTest {
         EchoServer echoServer1 = new EchoServer().setChildListener(tracker1).start();
         ChildTracker tracker2 = new ChildTracker();
         EchoServer echoServer2 = new EchoServer().setChildListener(tracker2).start();
-        Client client = connect();
+        RecordingWebSocketClient client = connect();
         try {
             client.send(connectMessage("127.0.0.1", echoServer1.port()));
             assertEquals("success", client.awaitResponse().action);
@@ -86,7 +79,7 @@ public class WsProxyControlHandlerTest {
             assertTrue("Previous target should be closed", tracker1.awaitEmpty(5000));
             assertTrue(tracker2.anyOpen.await(5, TimeUnit.SECONDS));
 
-            client.webSocket.send(ByteString.encodeUtf8("ping"));
+            client.sendBinary(ByteString.encodeUtf8("ping"));
             assertEquals("ping", client.awaitBinary().utf8());
         } finally {
             echoServer1.stop();
@@ -100,7 +93,7 @@ public class WsProxyControlHandlerTest {
         EchoServer echoServer1 = new EchoServer().setChildListener(tracker1).start();
         ChildTracker tracker2 = new ChildTracker();
         EchoServer echoServer2 = new EchoServer().setChildListener(tracker2).start();
-        Client client = connect();
+        RecordingWebSocketClient client = connect();
         try {
             client.send(connectMessage("127.0.0.1", echoServer1.port()));
             assertEquals("success", client.awaitResponse().action);
@@ -114,7 +107,7 @@ public class WsProxyControlHandlerTest {
 
             client.send(connectMessage("127.0.0.1", echoServer2.port()));
             assertEquals("success", client.awaitResponse().action);
-            client.webSocket.send(ByteString.encodeUtf8("again"));
+            client.sendBinary(ByteString.encodeUtf8("again"));
             assertEquals("again", client.awaitBinary().utf8());
         } finally {
             echoServer1.stop();
@@ -126,10 +119,10 @@ public class WsProxyControlHandlerTest {
     public void testCloseDuringConnectLeavesNoTarget() throws Exception {
         ChildTracker tracker = new ChildTracker();
         EchoServer echoServer = new EchoServer().setChildListener(tracker).start();
-        Client client = connect();
+        RecordingWebSocketClient client = connect();
         try {
             client.send(connectMessage("127.0.0.1", echoServer.port()));
-            client.webSocket.close(1000, "early");
+            client.close(1000, "early");
             assertTrue("No target connection should survive the WebSocket", tracker.awaitEmpty(5000));
         } finally {
             echoServer.stop();
@@ -140,7 +133,7 @@ public class WsProxyControlHandlerTest {
     public void testConnectFailureKeepsWebSocketReusable() throws Exception {
         ChildTracker tracker = new ChildTracker();
         EchoServer echoServer = new EchoServer().setChildListener(tracker).start();
-        Client client = connect();
+        RecordingWebSocketClient client = connect();
         try {
             client.send(connectMessage("127.0.0.1", closedPort()));
 
@@ -149,13 +142,13 @@ public class WsProxyControlHandlerTest {
             assertEquals("failure", response.action);
             assertNull("Connect failure must not send a closed event", client.pollEvent(300));
             assertFalse("WebSocket must stay open after connect failure",
-                    client.closed.await(300, TimeUnit.MILLISECONDS));
+                    client.awaitClosed(300, TimeUnit.MILLISECONDS));
 
             // The same WebSocket must serve the next tunnel
             client.send(connectMessage("127.0.0.1", echoServer.port()));
             assertEquals("success", client.awaitResponse().action);
             assertTrue("Target should be connected", tracker.anyOpen.await(5, TimeUnit.SECONDS));
-            client.webSocket.send(ByteString.encodeUtf8("reused"));
+            client.sendBinary(ByteString.encodeUtf8("reused"));
             assertEquals("reused", client.awaitBinary().utf8());
         } finally {
             echoServer.stop();
@@ -166,7 +159,7 @@ public class WsProxyControlHandlerTest {
     public void testTargetClosedSendsClosedEventAndKeepsWebSocket() throws Exception {
         ChildTracker tracker = new ChildTracker();
         EchoServer echoServer = new EchoServer().setChildListener(tracker).start();
-        Client client = connect();
+        RecordingWebSocketClient client = connect();
         try {
             client.send(connectMessage("127.0.0.1", echoServer.port()));
             ControlMessage success = client.awaitResponse();
@@ -185,7 +178,7 @@ public class WsProxyControlHandlerTest {
             // The WebSocket must stay usable for another target
             client.send(connectMessage("127.0.0.1", echoServer.port()));
             assertEquals("success", client.awaitResponse().action);
-            client.webSocket.send(ByteString.encodeUtf8("reused"));
+            client.sendBinary(ByteString.encodeUtf8("reused"));
             assertEquals("reused", client.awaitBinary().utf8());
         } finally {
             echoServer.stop();
@@ -196,7 +189,7 @@ public class WsProxyControlHandlerTest {
     public void testDisconnectDoesNotSendClosedEvent() throws Exception {
         ChildTracker tracker = new ChildTracker();
         EchoServer echoServer = new EchoServer().setChildListener(tracker).start();
-        Client client = connect();
+        RecordingWebSocketClient client = connect();
         try {
             client.send(connectMessage("127.0.0.1", echoServer.port()));
             assertEquals("success", client.awaitResponse().action);
@@ -223,7 +216,7 @@ public class WsProxyControlHandlerTest {
         EchoServer echoServer1 = new EchoServer().setChildListener(tracker1).start();
         ChildTracker tracker2 = new ChildTracker();
         EchoServer echoServer2 = new EchoServer().setChildListener(tracker2).start();
-        Client client = connect();
+        RecordingWebSocketClient client = connect();
         try {
             client.send(connectMessage("127.0.0.1", echoServer1.port()));
             assertEquals("success", client.awaitResponse().action);
@@ -234,7 +227,7 @@ public class WsProxyControlHandlerTest {
             assertTrue("Previous target should be closed", tracker1.awaitEmpty(5000));
             assertNull("Replacing the target must not send a closed event", client.pollEvent(1000));
 
-            client.webSocket.send(ByteString.encodeUtf8("second"));
+            client.sendBinary(ByteString.encodeUtf8("second"));
             assertEquals("second", client.awaitBinary().utf8());
         } finally {
             echoServer1.stop();
@@ -257,14 +250,14 @@ public class WsProxyControlHandlerTest {
         return msg;
     }
 
-    private Client connect() throws Exception {
-        Client client = new Client();
-        client.webSocket = mHttpClient.newWebSocket(
+    private RecordingWebSocketClient connect() throws Exception {
+        RecordingWebSocketClient client = new RecordingWebSocketClient();
+        mHttpClient.newWebSocket(
                 new Request.Builder()
                         .url("ws://127.0.0.1:" + mServer.port() + "/")
                         .addHeader("Sec-WebSocket-Protocol", WsProxyProtocol.SUB_PROTOCOL)
                         .build(), client);
-        assertTrue("WebSocket should open", client.open.await(5, TimeUnit.SECONDS));
+        assertTrue("WebSocket should open", client.awaitOpen(5, TimeUnit.SECONDS));
         return client;
     }
 
@@ -291,18 +284,24 @@ public class WsProxyControlHandlerTest {
 
         @Override
         public void onClosed(Channel ch) {
-            openChannels.remove(ch);
+            synchronized (openChannels) {
+                openChannels.remove(ch);
+                openChannels.notifyAll();
+            }
         }
 
         boolean awaitEmpty(long millis) throws InterruptedException {
             long deadline = System.currentTimeMillis() + millis;
-            while (System.currentTimeMillis() < deadline) {
-                if (openChannels.isEmpty()) {
-                    return true;
+            synchronized (openChannels) {
+                while (!openChannels.isEmpty()) {
+                    long remaining = deadline - System.currentTimeMillis();
+                    if (remaining <= 0) {
+                        return false;
+                    }
+                    openChannels.wait(remaining);
                 }
-                Thread.sleep(50);
+                return true;
             }
-            return openChannels.isEmpty();
         }
 
         void closeAll() {
@@ -313,81 +312,6 @@ public class WsProxyControlHandlerTest {
             for (Channel ch : channels) {
                 ch.close();
             }
-        }
-    }
-
-    /**
-     * OkHttp client collecting text and binary messages
-     */
-    private final class Client extends WebSocketListener {
-        final BlockingQueue<ControlMessage> responses = new LinkedBlockingQueue<>();
-        final BlockingQueue<ControlMessage> events = new LinkedBlockingQueue<>();
-        final BlockingQueue<ByteString> binaries = new LinkedBlockingQueue<>();
-        final CountDownLatch open = new CountDownLatch(1);
-        final CountDownLatch closed = new CountDownLatch(1);
-        WebSocket webSocket;
-
-        @Override
-        public void onOpen(@NotNull WebSocket webSocket, @NotNull Response response) {
-            this.webSocket = webSocket;
-            open.countDown();
-        }
-
-        @Override
-        public void onMessage(@NotNull WebSocket webSocket, @NotNull String text) {
-            ControlMessage msg = mGson.fromJson(text, ControlMessage.class);
-            if ("response".equals(msg.type)) {
-                responses.add(msg);
-            } else if ("event".equals(msg.type)) {
-                events.add(msg);
-            }
-        }
-
-        @Override
-        public void onMessage(@NotNull WebSocket webSocket, @NotNull ByteString bytes) {
-            binaries.add(bytes);
-        }
-
-        @Override
-        public void onClosing(@NotNull WebSocket webSocket, int code, String reason) {
-            webSocket.close(1000, null);
-            closed.countDown();
-        }
-
-        @Override
-        public void onClosed(@NotNull WebSocket webSocket, int code, String reason) {
-            closed.countDown();
-        }
-
-        @Override
-        public void onFailure(@NotNull WebSocket webSocket, @NotNull Throwable t, Response response) {
-            closed.countDown();
-        }
-
-        void send(ControlMessage msg) {
-            webSocket.send(mGson.toJson(msg));
-        }
-
-        ControlMessage awaitResponse() throws InterruptedException {
-            ControlMessage msg = responses.poll(5, TimeUnit.SECONDS);
-            assertNotNull("Should receive a control response", msg);
-            return msg;
-        }
-
-        ByteString awaitBinary() throws InterruptedException {
-            ByteString bytes = binaries.poll(5, TimeUnit.SECONDS);
-            assertNotNull("Should receive binary data", bytes);
-            return bytes;
-        }
-
-        ControlMessage awaitEvent() throws InterruptedException {
-            ControlMessage msg = events.poll(5, TimeUnit.SECONDS);
-            assertNotNull("Should receive a control event", msg);
-            return msg;
-        }
-
-        ControlMessage pollEvent(long millis) throws InterruptedException {
-            return events.poll(millis, TimeUnit.MILLISECONDS);
         }
     }
 }

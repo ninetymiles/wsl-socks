@@ -227,6 +227,7 @@ public class WsProxyControlHandlerBarrierTest {
                 io.netty.buffer.ByteBuf data = (io.netty.buffer.ByteBuf) msg;
                 synchronized (received) {
                     received.append(data.toString(StandardCharsets.UTF_8));
+                    received.notifyAll();
                 }
             }
         }
@@ -237,32 +238,37 @@ public class WsProxyControlHandlerBarrierTest {
 
         @Override
         public void onClosed(Channel ch) {
-            openChannels.remove(ch);
+            synchronized (openChannels) {
+                openChannels.remove(ch);
+                openChannels.notifyAll();
+            }
         }
 
         boolean awaitEmpty(long millis) throws InterruptedException {
             long deadline = System.currentTimeMillis() + millis;
-            while (System.currentTimeMillis() < deadline) {
-                if (openChannels.isEmpty()) {
-                    return true;
+            synchronized (openChannels) {
+                while (!openChannels.isEmpty()) {
+                    long remaining = deadline - System.currentTimeMillis();
+                    if (remaining <= 0) {
+                        return false;
+                    }
+                    openChannels.wait(remaining);
                 }
-                Thread.sleep(20);
+                return true;
             }
-            return openChannels.isEmpty();
         }
 
         boolean awaitData(String payload, long millis) throws InterruptedException {
             long deadline = System.currentTimeMillis() + millis;
-            while (System.currentTimeMillis() < deadline) {
-                synchronized (received) {
-                    if (received.indexOf(payload) >= 0) {
-                        return true;
-                    }
-                }
-                Thread.sleep(20);
-            }
             synchronized (received) {
-                return received.indexOf(payload) >= 0;
+                while (received.indexOf(payload) < 0) {
+                    long remaining = deadline - System.currentTimeMillis();
+                    if (remaining <= 0) {
+                        return false;
+                    }
+                    received.wait(remaining);
+                }
+                return true;
             }
         }
     }

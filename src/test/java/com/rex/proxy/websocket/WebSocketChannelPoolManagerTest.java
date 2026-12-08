@@ -118,7 +118,7 @@ public class WebSocketChannelPoolManagerTest {
 
         Channel first = acquire();
         poolManager.release(first);
-        Thread.sleep(500);
+        awaitRelease(first);
 
         Channel second = acquire();
         try {
@@ -136,8 +136,9 @@ public class WebSocketChannelPoolManagerTest {
         Channel first = acquire();
         poolManager.release(first);
 
-        Thread.sleep(2000);
-        assertFalse("Idle pooled connection should be closed after the lease", first.isActive());
+        assertTrue("Idle pooled connection should be closed after the lease",
+                first.closeFuture().await(5, TimeUnit.SECONDS));
+        assertFalse(first.isActive());
 
         Channel second = acquire();
         try {
@@ -174,7 +175,6 @@ public class WebSocketChannelPoolManagerTest {
 
         Channel first = acquire();
         Future<Channel> pending = poolManager.acquire();
-        Thread.sleep(500);
         assertFalse("Second acquire should wait for capacity", pending.isDone());
 
         poolManager.release(first);
@@ -191,7 +191,7 @@ public class WebSocketChannelPoolManagerTest {
         assertFalse("Precondition: reads are paused", first.config().isAutoRead());
 
         poolManager.release(first);
-        Thread.sleep(500);
+        awaitRelease(first);
 
         Channel second = acquire();
         try {
@@ -214,5 +214,54 @@ public class WebSocketChannelPoolManagerTest {
         assertFalse("Queued acquire should fail after timeout", pending.isSuccess());
 
         first.close();
+    }
+
+    @Test
+    public void testReleaseRejectsChannelWithoutCodecBoundary() throws Exception {
+        config.poolMaxConnections = 1;
+        poolManager.init(config, group);
+
+        Channel first = acquire();
+        first.pipeline().remove(WsProxyControlCodec.class);
+        poolManager.release(first);
+
+        assertTrue("A channel without the control codec must be closed",
+                first.closeFuture().await(5, TimeUnit.SECONDS));
+
+        Channel second = acquire();
+        try {
+            assertNotSame("The closed channel must not be returned to the pool", first, second);
+            assertTrue(second.isActive());
+        } finally {
+            second.close();
+        }
+    }
+
+    @Test
+    public void testAcquireBeforeIdleDeadlineKeepsChannel() throws Exception {
+        config.poolIdleSeconds = 1;
+        poolManager.init(config, group);
+
+        Channel first = acquire();
+        poolManager.release(first);
+        awaitRelease(first);
+
+        Channel again = acquire();
+        try {
+            assertSame("A channel acquired before the idle deadline must be reused", first, again);
+            assertFalse("The idle lease must be cancelled by acquire",
+                    again.closeFuture().await(1500, TimeUnit.MILLISECONDS));
+            assertTrue(again.isActive());
+        } finally {
+            again.close();
+        }
+    }
+
+    /**
+     * Wait until the asynchronous release task has run on the channel event loop.
+     */
+    private void awaitRelease(Channel channel) throws Exception {
+        channel.eventLoop().submit(() -> {
+        }).sync();
     }
 }

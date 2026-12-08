@@ -2,6 +2,10 @@ package com.rex.proxy.websocket.control;
 
 import org.junit.Test;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 
 import static org.junit.Assert.assertEquals;
@@ -187,6 +191,31 @@ public class ControlAuthBuilderTest {
                 .setPort(443)
                 .build();
         assertEquals("IC3x2/tK94XBWbpBS6VsdM6zqfnhtl0BS1eExjAt+t4=", token);
+    }
+
+    @Test
+    public void testNonAsciiTokenMatchesIndependentServerCalculation() throws Exception {
+        String secret = "密钥";
+        String address = "例子.测试";
+        int port = 8443;
+
+        Mac hmac = Mac.getInstance("HmacSHA256");
+        hmac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        hmac.update(NONCE);
+        hmac.update(address.getBytes(StandardCharsets.UTF_8));
+        hmac.update(ByteBuffer.allocate(Integer.BYTES).putInt(port).array());
+        String serverToken = Base64.getEncoder().encodeToString(hmac.doFinal());
+
+        String clientToken = new ControlAuthBuilder()
+                .setSecret(secret)
+                .setNonce(NONCE)
+                .setAddress(address)
+                .setPort(port)
+                .build();
+
+        assertEquals("Both sides must compute the same UTF-8 token", serverToken, clientToken);
+        assertTrue("The server comparison must accept the client token",
+                ControlAuthBuilder.matches(serverToken, clientToken));
     }
 
     @Test

@@ -2,6 +2,7 @@ package com.rex.proxy.websocket;
 
 import com.google.gson.Gson;
 import com.rex.proxy.WslServer;
+import com.rex.proxy.utils.TestPorts;
 import com.rex.proxy.websocket.control.ControlAuthBuilder;
 import com.rex.proxy.websocket.control.ControlMessage;
 import com.rex.proxy.websocket.control.WsProxyControlCodec;
@@ -168,8 +169,8 @@ public class WsProxyControlHandlerAuthTest {
         ControlMessage connectMsg = new ControlMessage();
         connectMsg.type = "request";
         connectMsg.action = "connect";
-        connectMsg.address = "www.example.com";
-        connectMsg.port = 443;
+        connectMsg.address = "127.0.0.1";
+        connectMsg.port = TestPorts.freePort();
         // No token field!
 
         writeInbound(connectMsg);
@@ -190,13 +191,14 @@ public class WsProxyControlHandlerAuthTest {
         ControlMessage connectMsg = new ControlMessage();
         connectMsg.type = "request";
         connectMsg.action = "connect";
-        connectMsg.address = "www.example.com";
-        connectMsg.port = 443;
+        int closedPort = TestPorts.freePort();
+        connectMsg.address = "127.0.0.1";
+        connectMsg.port = closedPort;
         connectMsg.token = new ControlAuthBuilder()
                 .setSecret(config.proxyUid)
                 .setNonce(nonce)
-                .setAddress("www.example.com")
-                .setPort(443)
+                .setAddress("127.0.0.1")
+                .setPort(closedPort)
                 .build();
 
         writeInbound(connectMsg);
@@ -217,8 +219,8 @@ public class WsProxyControlHandlerAuthTest {
         ControlMessage connectMsg = new ControlMessage();
         connectMsg.type = "request";
         connectMsg.action = "connect";
-        connectMsg.address = "www.example.com";
-        connectMsg.port = 443;
+        connectMsg.address = "127.0.0.1";
+        connectMsg.port = TestPorts.freePort();
         // No authorization, no token!
 
         writeInbound(connectMsg);
@@ -253,8 +255,8 @@ public class WsProxyControlHandlerAuthTest {
             ControlMessage connectMsg = new ControlMessage();
             connectMsg.type = "request";
             connectMsg.action = "connect";
-            connectMsg.address = "www.example.com";
-            connectMsg.port = 443;
+            connectMsg.address = "127.0.0.1";
+            connectMsg.port = TestPorts.freePort();
 
             noAuthChannel.writeInbound(new TextWebSocketFrame(gson.toJson(connectMsg)));
 
@@ -289,8 +291,8 @@ public class WsProxyControlHandlerAuthTest {
             ControlMessage connectMsg = new ControlMessage();
             connectMsg.type = "request";
             connectMsg.action = "connect";
-            connectMsg.address = "host" + i + ".example.com";
-            connectMsg.port = 443;
+            connectMsg.address = "127.0.0.1";
+            connectMsg.port = TestPorts.freePort();
 
             writeInbound(connectMsg);
 

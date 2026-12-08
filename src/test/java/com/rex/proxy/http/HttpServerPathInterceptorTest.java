@@ -202,7 +202,14 @@ public class HttpServerPathInterceptorTest {
         WebSocketChannelPoolManager.getInstance().init(config, group);
         try {
             EmbeddedChannel channel = new EmbeddedChannel();
+            CountDownLatch responseWritten = new CountDownLatch(1);
             channel.pipeline()
+                    .addLast(new ChannelOutboundHandlerAdapter() {
+                        @Override
+                        public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+                            ctx.write(msg, promise).addListener(future -> responseWritten.countDown());
+                        }
+                    })
                     .addLast(new HttpServerPathInterceptor(config).group(group));
 
             String targetHost = "some.host";
@@ -211,9 +218,6 @@ public class HttpServerPathInterceptorTest {
             request.headers().set("HOST", targetHost);
             sLogger.trace("Send request to proxy server");
             channel.writeInbound(request);
-
-            // Wait for WebSocket connection to be established (PooledWebSocketConnector is async)
-            Thread.sleep(500);
 
             ArgumentCaptor<WebSocket> ws = ArgumentCaptor.forClass(WebSocket.class);
             verify(listener, timeout(10000)).onOpen(ws.capture(), any());
@@ -238,7 +242,8 @@ public class HttpServerPathInterceptorTest {
             msg.action = "success";
             ws.getValue().send(gson.toJson(msg));
 
-            Thread.sleep(1000); // Let server can handle the RemoteReady event and send response
+            assertTrue("Proxy must answer after the tunnel is ready",
+                    responseWritten.await(5, TimeUnit.SECONDS));
             sLogger.trace("Read response from proxy server");
             FullHttpResponse response = channel.readOutbound();
             assertEquals(200, response.status().code());

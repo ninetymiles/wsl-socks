@@ -15,11 +15,17 @@
  */
 package com.rex.proxy.utils;
 
+import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandler.Sharable;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.util.ReferenceCountUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Handler implementation for the echo server.
@@ -29,11 +35,22 @@ public class EchoServerHandler extends ChannelInboundHandlerAdapter {
 
     private static final Logger sLogger = LoggerFactory.getLogger(EchoServerHandler.class.getSimpleName());
 
-    private EchoServer.ChildListener mListener;
+    private final EchoServer.ChildListener mListener;
+    private final long mResponseDelayMillis;
+    private final String mCloseMarker;
+    private final boolean mCloseAfterRead;
 
     public EchoServerHandler(EchoServer.ChildListener listener) {
+        this(listener, 0, null, false);
+    }
+
+    public EchoServerHandler(EchoServer.ChildListener listener, long responseDelayMillis,
+                             String closeMarker, boolean closeAfterRead) {
         sLogger.trace("");
         mListener = listener;
+        mResponseDelayMillis = responseDelayMillis;
+        mCloseMarker = closeMarker;
+        mCloseAfterRead = closeAfterRead;
     }
 
     @Override
@@ -42,9 +59,40 @@ public class EchoServerHandler extends ChannelInboundHandlerAdapter {
         if (mListener != null) {
             mListener.onRead(ctx.channel(), msg);
         }
+        if (mCloseMarker != null) {
+            writeMarkerThenClose(ctx);
+            ReferenceCountUtil.release(msg);
+            return;
+        }
+        if (mCloseAfterRead) {
+            ReferenceCountUtil.release(msg);
+            ctx.close();
+            return;
+        }
+        if (mResponseDelayMillis > 0) {
+            ctx.executor().schedule(() -> {
+                if (!ctx.channel().isActive()) {
+                    ReferenceCountUtil.release(msg);
+                    return;
+                }
+                ctx.writeAndFlush(msg);
+                if (mListener != null) {
+                    mListener.onWrite(ctx.channel(), msg);
+                }
+            }, mResponseDelayMillis, TimeUnit.MILLISECONDS);
+            return;
+        }
         ctx.writeAndFlush(msg);
         if (mListener != null) {
             mListener.onWrite(ctx.channel(), msg);
+        }
+    }
+
+    private void writeMarkerThenClose(ChannelHandlerContext ctx) {
+        Object marker = Unpooled.copiedBuffer(mCloseMarker, StandardCharsets.UTF_8);
+        ctx.writeAndFlush(marker).addListener(ChannelFutureListener.CLOSE);
+        if (mListener != null) {
+            mListener.onWrite(ctx.channel(), marker);
         }
     }
 

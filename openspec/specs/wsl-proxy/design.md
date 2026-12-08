@@ -291,20 +291,20 @@ WslLocal 入站
 
 | 协议面 | 覆盖 | 缺口 |
 |---|---|---|
-| WS 握手 / wss | `WslServerTest.testWebsocket`、`testSecuredWebsocket` | 子协议缺失、握手失败 |
-| 路径过滤 | `WslServerTest.testConfigPath` | 前缀误匹配 |
-| TLS | `WslServerTest.testSSL*`、`WslLocalTest.testWssProxyIgnoreCert` | verify=true 失败、`proxyCertVerify` 省略 |
-| hello / 逐请求 token | `WsProxyControlHandlerAuthTest`、`WslServerTest.testProxyAuthReject/Success` | 客户端鉴权端到端、错误 token |
-| 连接级授权 | `WsProxyControlHandlerAuthTest`、`WsClientHandlerPooledTest` | 与真实池化联调 |
-| 建链 + 数据 | `WslServerTest.testProxy*`、`testProxyLargeFrame` | client→server 大帧经真实 WS |
-| 目标生命周期 | `WsProxyControlHandlerTest` 8 例、`WsProxyControlHandlerGenerationTest`、`ConnectionPoolIntegrationTest` | 目标 EOF、目标空闲、失败后 WS 复用与归还 |
-| 池容量 / 排队 / 租约 | `WebSocketChannelPoolManagerTest` | 租约取消、归还准入 |
-| 复用端到端 | `ConnectionPoolIntegrationTest` | 鉴权池化、HTTP 入站、并发、失败目标后复用 |
-| 超时 / 重试 | `testReusedConnectionRetriedAfterConnectTimeout` | 新连接超时、hello/authorized 超时 |
-| 控制消息异常 | 无 | 非法 JSON、`null`、未知字段、重复 hello |
-| 关闭传播 | 目标关闭 → 客户端（`testTargetClosedSendsClosedEventAndKeepsWebSocket`、`testTargetClosedPropagatesEofAndKeepsPooledConnection`） | WS 关闭 → 目标、本地 abort |
+| WS 握手 / wss | `WslServerTest.testWebsocket`、`testSecuredWebsocket`、`WsServerPathInterceptorTest`（子协议拒绝）、`WsHandshakeFailureContractTest`（404/非 101 客户端侧） | 无 |
+| 路径过滤 | `WslServerTest.testConfigPath`、`HttpServerPathInterceptorTest` | 前缀误匹配（未承诺） |
+| TLS | `WslServerTest.testSSL*`、`PooledWsClientInitializerTest`、`WslLocalTest.testWssProxyIgnoreCert/Verify` | 无 |
+| hello / 逐请求 token | `WsProxyControlHandlerAuthTest`、`ControlAuthBuilderTest`、`WslServerTest.testProxyAuthReject/Success`、`WebSocketChannelPoolManagerTest` 鉴权端到端 | 无 |
+| 连接级授权 | `WsProxyControlHandlerAuthTest`、`WsClientHandlerPooledTest`、`WebSocketChannelPoolManagerTest` | 无 |
+| 建链 + 数据 | `WslServerTest.testProxy*`、`WslLocalTest.testSocksProxyLargeData/testSocksProxyLargeRequest`、`WsProxyRawToWsTest`（65535/65536 边界）、`WsProxyWsToRawTest` | 无 |
+| 目标生命周期 | `WsProxyControlHandlerTest`、`WsProxyControlHandlerGenerationTest`、`WsProxyControlHandlerBarrierTest`、`WsProxyControlHandlerIdleTest`、`ConnectionPoolIntegrationTest` | WS 关闭 → 目标、本地 abort（部分） |
+| 池容量 / 排队 / 租约 | `WebSocketChannelPoolManagerTest`（acquire 超时、容量排队、归还准入、租约取消、autoRead） | 无 |
+| 复用端到端 | `ConnectionPoolIntegrationTest`（两向隔离、鉴权池化、超时重试、背压） | 无 |
+| 超时 / 重试 | `WsChannelAuthenticatorTest`、`testReusedConnectionRetriedAfterConnectTimeout` | 无 |
+| 控制消息异常 | `WsProxyControlCodecTest`、`WsControlMessageContractTest`（非法 JSON、`null`、未知 action） | 重复 hello（规范未定义） |
+| 关闭传播 | 目标关闭 → 客户端、关闭后复用（`testTargetClosedSendsClosedEventAndKeepsWebSocket`、`testTargetClosedPropagatesEofAndKeepsPooledConnection`） | WS 关闭 → 目标、本地 abort（部分） |
 
-测试质量问题：`WsProxyControlHandlerAuthTest` 会真实访问 `www.example.com`；多处 `Thread.sleep`；固定端口 1234/8007；`WslLocalTest.testAuth` 设置全局 `Authenticator` 不恢复；缺少按消息序列断言的协议契约测试。
+测试质量问题已清理：`WsProxyControlHandlerAuthTest` 不再访问 `www.example.com`；固定端口改为临时端口；测试中不再使用 `Thread.sleep`（改为 latch/future 或带截止时间的轮询）；`WslLocalTest.testAuth` 在 `@After` 恢复全局 `Authenticator`。消息记录器已抽取为 `RecordingWebSocketClient` 共享夹具。
 
 ## Refactor Candidates
 

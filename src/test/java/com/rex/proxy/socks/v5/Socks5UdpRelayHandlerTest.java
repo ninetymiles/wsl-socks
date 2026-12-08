@@ -16,8 +16,11 @@ import org.slf4j.LoggerFactory;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 
 public class Socks5UdpRelayHandlerTest {
 
@@ -59,9 +62,15 @@ public class Socks5UdpRelayHandlerTest {
                 .data(Unpooled.wrappedBuffer("HelloWorld!".getBytes()))
                 .build());
 
-        Thread.sleep(100);
-
-        Socks5UdpRelayMessage msg = channel.readOutbound();
+        Socks5UdpRelayMessage msg = null;
+        long deadline = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < deadline && msg == null) {
+            msg = channel.readOutbound();
+            if (msg == null) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+            }
+        }
+        assertNotNull("The relay must forward the response", msg);
         assertEquals("helloworld!", StandardCharsets.UTF_8
                 .newDecoder()
                 .decode(msg.data.nioBuffer())
