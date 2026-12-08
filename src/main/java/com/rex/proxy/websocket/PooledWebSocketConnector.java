@@ -10,6 +10,7 @@ import io.netty.util.concurrent.Future;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
@@ -50,11 +51,11 @@ public class PooledWebSocketConnector {
         private final ChannelHandlerContext mLocalCtx;
         private final Supplier<SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>> mStateHandlerFactory;
 
-        private Channel mWsChannel;
-        private ChannelFutureListener mWsCloseListener;
-        private SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent> mStateHandler;
-        private boolean mLocalClosed;
-        private boolean mFinished;
+        private volatile Channel mWsChannel;
+        private volatile ChannelFutureListener mWsCloseListener;
+        private volatile SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent> mStateHandler;
+        private volatile boolean mLocalClosed;
+        private final AtomicBoolean mFinished = new AtomicBoolean();
 
         Tunnel(String dstAddr, int dstPort, ChannelHandlerContext localCtx,
                Supplier<SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>> stateHandlerFactory) {
@@ -81,7 +82,7 @@ public class PooledWebSocketConnector {
                         return;
                     }
                     final Channel wsChannel = future.getNow();
-                    if (mLocalClosed || mFinished) {
+                    if (mLocalClosed || mFinished.get()) {
                         wsChannel.close();
                         return;
                     }
@@ -95,6 +96,11 @@ public class PooledWebSocketConnector {
         }
 
         private void assemble(Channel wsChannel, final int attempt) {
+            if (mFinished.get()) {
+                // The tunnel finished while this acquisition was in flight
+                wsChannel.close();
+                return;
+            }
             try {
                 mWsChannel = wsChannel;
                 wsChannel.attr(WsClientHandler.ATTR_ESTABLISHED).set(false);
@@ -111,11 +117,10 @@ public class PooledWebSocketConnector {
                 wsChannel.pipeline().addLast("wsClientHandler", clientHandler);
 
                 mWsCloseListener = future -> {
-                    if (mFinished) {
+                    if (!tryFinish()) {
                         return;
                     }
                     sLogger.debug("WebSocket connection lost {}", future.channel().remoteAddress());
-                    mFinished = true;
                     if (mLocalCtx.channel().isActive()) {
                         mLocalCtx.channel().close();
                     }
@@ -135,14 +140,18 @@ public class PooledWebSocketConnector {
 
         private void onLocalClosed() {
             mLocalClosed = true;
-            if (mWsChannel == null || mFinished) {
+            // Win the completion before the null check, otherwise an in-flight acquire
+            // may assemble a tunnel that nobody will ever clean up
+            if (!tryFinish()) {
                 return;
             }
 
-            mFinished = true;
-            removeWsCloseListener(mWsChannel);
-
             Channel wsChannel = mWsChannel;
+            if (wsChannel == null) {
+                return;
+            }
+            removeWsCloseListener(wsChannel);
+
             if (Boolean.TRUE.equals(wsChannel.attr(WsClientHandler.ATTR_ESTABLISHED).get()) && wsChannel.isActive()) {
                 // Stop forwarding local reads before sending disconnect. A read that is already
                 // queued in the local event loop would otherwise be written to a WebSocket that
@@ -167,7 +176,7 @@ public class PooledWebSocketConnector {
         }
 
         private void onConnectTimeout(int attempt, boolean reused) {
-            if (mFinished) {
+            if (mFinished.get()) {
                 return;
             }
             Channel wsChannel = mWsChannel;
@@ -196,10 +205,11 @@ public class PooledWebSocketConnector {
          * so finish this tunnel and return the connection to the pool instead of closing it.
          */
         private void onConnectFailed() {
-            if (mFinished) {
+            // Only the winner of the completion may report and release, a concurrent
+            // local close already owns the cleanup otherwise
+            if (!reportFailure()) {
                 return;
             }
-            reportFailure();
 
             Channel wsChannel = mWsChannel;
             if (wsChannel == null) {
@@ -231,11 +241,20 @@ public class PooledWebSocketConnector {
             }
         }
 
-        private void reportFailure() {
-            if (mFinished) {
-                return;
+        /**
+         * Try to become the only thread that finishes this tunnel.
+         */
+        private boolean tryFinish() {
+            return mFinished.compareAndSet(false, true);
+        }
+
+        /**
+         * @return true when this caller won the completion and reported the failure
+         */
+        private boolean reportFailure() {
+            if (!tryFinish()) {
+                return false;
             }
-            mFinished = true;
             try {
                 SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent> stateHandler = mStateHandler;
                 if (stateHandler == null) {
@@ -245,6 +264,7 @@ public class PooledWebSocketConnector {
             } catch (Exception ex) {
                 sLogger.debug("Failed to report remote failure", ex);
             }
+            return true;
         }
     }
 }
