@@ -260,7 +260,10 @@ public class WsProxyControlHandlerTest {
     private Client connect() throws Exception {
         Client client = new Client();
         client.webSocket = mHttpClient.newWebSocket(
-                new Request.Builder().url("ws://127.0.0.1:" + mServer.port() + "/").build(), client);
+                new Request.Builder()
+                        .url("ws://127.0.0.1:" + mServer.port() + "/")
+                        .addHeader("Sec-WebSocket-Protocol", WsProxyProtocol.SUB_PROTOCOL)
+                        .build(), client);
         assertTrue("WebSocket should open", client.open.await(5, TimeUnit.SECONDS));
         return client;
     }

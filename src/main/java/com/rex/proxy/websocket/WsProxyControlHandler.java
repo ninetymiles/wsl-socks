@@ -16,8 +16,8 @@ import io.netty.util.concurrent.Promise;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.security.SecureRandom;
 import java.util.Base64;
-import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -46,6 +46,9 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
     // Close an orphan target connection that received no traffic for a long time
     private static final int TARGET_IDLE_SECONDS = WsProxyProtocol.TARGET_IDLE_SECONDS;
 
+    // Shared strong nonce generator, one instance is enough for every connection
+    private static final SecureRandom sSecureRandom = new SecureRandom();
+
     private final EventLoopGroup mWorkerGroup;
     private final WslServer.Configuration mConfig;
     private final int mTargetIdleSeconds;
@@ -55,7 +58,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
     }
 
     WsProxyControlHandler(EventLoopGroup group, WslServer.Configuration config, int targetIdleSeconds) {
-        sLogger.trace("group={} config={}", group, config);
+        sLogger.trace("group={} targetIdleSeconds={}", group, targetIdleSeconds);
         mWorkerGroup = group;
         mConfig = config;
         mTargetIdleSeconds = targetIdleSeconds;
@@ -98,7 +101,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                         .setAddress(msg.address)
                         .setPort(msg.port)
                         .build();
-                if (!credential.equals(msg.token)) {
+                if (!ControlAuthBuilder.matches(credential, msg.token)) {
                     sLogger.debug("reject proxy {} to address={} port={}", ctx.channel().remoteAddress(), msg.address, msg.port);
 
                     ControlMessage resp = new ControlMessage();
@@ -212,7 +215,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
 
         // Generate nonce for this connection
         byte[] nonce = new byte[32]; // 256bit nonce long enough
-        new Random().nextBytes(nonce);
+        sSecureRandom.nextBytes(nonce);
         ctx.channel().attr(ATTR_NONCE).set(nonce);
         ctx.channel().attr(ATTR_AUTHORIZED).set(false);
         ctx.channel().attr(ATTR_GENERATION).set(new AtomicInteger());
@@ -336,7 +339,11 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
      */
     private void handleAuthorization(ChannelHandlerContext ctx, ControlMessage msg) {
         if (mConfig.proxyUid == null) {
-            sLogger.warn("Received authorization but auth not enabled");
+            // Auth is driven by the server configuration, an open server accepts the connection
+            sLogger.info("Authorization not required, accept {}", ctx.channel().remoteAddress());
+            ControlMessage resp = new ControlMessage();
+            resp.type = "authorized";
+            ctx.writeAndFlush(resp);
             return;
         }
 
@@ -348,7 +355,7 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                 .setNonce(nonce)
                 .build();
 
-        if (expectedCredential.equals(msg.token)) {
+        if (ControlAuthBuilder.matches(expectedCredential, msg.token)) {
             // Authorization successful
             ctx.channel().attr(ATTR_AUTHORIZED).set(true);
             sLogger.info("WebSocket connection {} authorized successfully", ctx.channel().remoteAddress());

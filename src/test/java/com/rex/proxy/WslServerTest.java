@@ -1,9 +1,13 @@
 package com.rex.proxy;
 
 import com.google.gson.Gson;
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.rex.proxy.utils.AllowAllHostnameVerifier;
 import com.rex.proxy.utils.EchoServer;
 import com.rex.proxy.utils.X509TrustAllManager;
+import com.rex.proxy.websocket.WsProxyProtocol;
 import com.rex.proxy.websocket.control.ControlAuthBuilder;
 import com.rex.proxy.websocket.control.ControlMessage;
 import okhttp3.*;
@@ -60,7 +64,7 @@ public class WslServerTest {
         CountDownLatch opened = new CountDownLatch(1);
         new OkHttpClient.Builder()
                 .build()
-                .newWebSocket(new Request.Builder().url("ws://127.0.0.1:" + port + "/").build(),
+                .newWebSocket(wsRequest().url("ws://127.0.0.1:" + port + "/").build(),
                         new WebSocketListener() {
                             @Override
                             public void onOpen(@NotNull WebSocket webSocket, @NotNull Response response) {
@@ -223,7 +227,7 @@ public class WslServerTest {
         WebSocketListener listener = mock(WebSocketListener.class);
         OkHttpClient client = new OkHttpClient.Builder()
                 .build();
-        Request request = new Request.Builder()
+        Request request = wsRequest()
                 .url("ws://127.0.0.1:" + server.port() + "/")
                 .build();
         WebSocket ws = client.newWebSocket(request, listener);
@@ -271,6 +275,11 @@ public class WslServerTest {
         server.stop();
     }
 
+    private static Request.Builder wsRequest() {
+        return new Request.Builder()
+                .addHeader("Sec-WebSocket-Protocol", WsProxyProtocol.SUB_PROTOCOL);
+    }
+
     private WebSocket openWebSocket(int port, CountDownLatch closed) {
         WebSocketListener listener = new WebSocketListener() {
             @Override
@@ -285,7 +294,7 @@ public class WslServerTest {
         };
         return new OkHttpClient.Builder()
                 .build()
-                .newWebSocket(new Request.Builder().url("ws://127.0.0.1:" + port + "/").build(), listener);
+                .newWebSocket(wsRequest().url("ws://127.0.0.1:" + port + "/").build(), listener);
     }
 
     @Test
@@ -306,7 +315,7 @@ public class WslServerTest {
                 .sslSocketFactory(sslContext.getSocketFactory(), trustManager)
                 .hostnameVerifier(new AllowAllHostnameVerifier())
                 .build();
-        Request request = new Request.Builder()
+        Request request = wsRequest()
                 .url("wss://127.0.0.1:" + server.port() + "/")
                 .build();
         WebSocket ws = client.newWebSocket(request, listener);
@@ -345,7 +354,7 @@ public class WslServerTest {
 
         OkHttpClient client = new OkHttpClient.Builder()
                 .build();
-        Request request = new Request.Builder()
+        Request request = wsRequest()
                 .url("ws://127.0.0.1:" + server.port() + "/")
                 .build();
         WebSocket ws = client.newWebSocket(request, listener);
@@ -413,7 +422,7 @@ public class WslServerTest {
 
         OkHttpClient client = new OkHttpClient.Builder()
                 .build();
-        Request request = new Request.Builder()
+        Request request = wsRequest()
                 .url("ws://[" + ipv6Host + "]:" + server.port() + "/")
                 .build();
         WebSocket ws = client.newWebSocket(request, listener);
@@ -473,7 +482,7 @@ public class WslServerTest {
 
         OkHttpClient client = new OkHttpClient.Builder()
                 .build();
-        Request request = new Request.Builder()
+        Request request = wsRequest()
                 .url("ws://127.0.0.1:" + server.port() + "/")
                 .build();
 
@@ -570,7 +579,7 @@ public class WslServerTest {
         });
         OkHttpClient client = new OkHttpClient.Builder()
                 .build();
-        Request request = new Request.Builder()
+        Request request = wsRequest()
                 .url("ws://127.0.0.1:" + proxyServer.port() + "/")
                 .build();
         WebSocket ws = client.newWebSocket(request, listener);
@@ -661,7 +670,7 @@ public class WslServerTest {
         WebSocketListener listener = mock(WebSocketListener.class);
         OkHttpClient client = new OkHttpClient.Builder()
                 .build();
-        Request request = new Request.Builder()
+        Request request = wsRequest()
                 .url("ws://127.0.0.1:" + server.port() + "/")
                 .build();
         WebSocket ws = client.newWebSocket(request, listener);
@@ -714,7 +723,7 @@ public class WslServerTest {
         WebSocketListener listener = mock(WebSocketListener.class);
         OkHttpClient client = new OkHttpClient.Builder()
                 .build();
-        Request request = new Request.Builder()
+        Request request = wsRequest()
                 .url("ws://127.0.0.1:" + server.port() + "/")
                 .build();
         WebSocket ws = client.newWebSocket(request, listener);
@@ -755,5 +764,49 @@ public class WslServerTest {
 
         server.stop();
         httpServer.close();
+    }
+
+    @Test
+    public void testInvalidSslCertFailsStart() {
+        WslServer.Configuration conf = new WslServer.Configuration("127.0.0.1", 0);
+        conf.ssl = true;
+        conf.sslCert = "/nonexistent/test.cert.pem";
+        conf.sslKey = "/nonexistent/test.key.p8.pem";
+
+        assertThrows(IllegalStateException.class, () -> new WslServer().config(conf).start());
+    }
+
+    @Test
+    public void testNonLoopbackWithoutAuthWarns() throws Exception {
+        ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(WslServer.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+
+        WslServer server = null;
+        try {
+            server = new WslServer()
+                    .config(new WslServer.Configuration("0.0.0.0", 0))
+                    .start();
+
+            assertTrue("Unauthenticated non loopback listener should warn", appender.list.stream()
+                    .anyMatch(e -> e.getLevel() == Level.WARN
+                            && e.getFormattedMessage().contains("without proxyUid")));
+        } finally {
+            if (server != null) {
+                server.stop();
+            }
+            logger.detachAppender(appender);
+        }
+    }
+
+    @Test
+    public void testConfigurationToStringHidesSecrets() {
+        WslServer.Configuration conf = new WslServer.Configuration("0.0.0.0", 1, "cert", "key", "secret-password");
+        conf.proxyUid = "secret-uid";
+
+        String text = conf.toString();
+        assertFalse("sslKeyPassword must not be logged", text.contains("secret-password"));
+        assertFalse("proxyUid must not be logged", text.contains("secret-uid"));
     }
 }

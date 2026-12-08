@@ -1,5 +1,6 @@
 package com.rex.proxy;
 
+import com.rex.proxy.websocket.WsProxyProtocol;
 import okhttp3.*;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
@@ -31,6 +32,7 @@ public class WslTest {
                 .build();
         Request request = new Request.Builder()
                 .url("ws://127.0.0.1:" + server.port() + "/")
+                .addHeader("Sec-WebSocket-Protocol", WsProxyProtocol.SUB_PROTOCOL)
                 .build();
         WebSocket ws = client.newWebSocket(request, listener);
 

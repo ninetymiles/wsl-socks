@@ -5,6 +5,9 @@ import com.rex.proxy.WslServer;
 import com.rex.proxy.websocket.control.ControlAuthBuilder;
 import com.rex.proxy.websocket.control.ControlMessage;
 import com.rex.proxy.websocket.control.WsProxyControlCodec;
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
@@ -12,6 +15,7 @@ import io.netty.util.AttributeKey;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.slf4j.LoggerFactory;
 
 import java.util.Base64;
 
@@ -294,5 +298,131 @@ public class WsProxyControlHandlerAuthTest {
             Boolean stillAuthorized = channel.attr(ATTR_AUTHORIZED).get();
             assertTrue("Should remain authorized for request " + i, stillAuthorized);
         }
+    }
+
+    @Test
+    public void testAuthorizationWithNullTokenRejected() {
+        readOutbound(); // hello
+
+        ControlMessage authMsg = new ControlMessage();
+        authMsg.type = "authorization";
+        authMsg.token = null;
+        writeInbound(authMsg);
+
+        ControlMessage response = readOutbound();
+        assertNotNull(response);
+        assertEquals("response", response.type);
+        assertEquals("reject", response.action);
+        assertFalse("Channel should be closed", channel.isActive());
+    }
+
+    @Test
+    public void testAuthorizationWithMalformedTokenRejected() {
+        readOutbound(); // hello
+
+        ControlMessage authMsg = new ControlMessage();
+        authMsg.type = "authorization";
+        authMsg.token = "!!!not-base64!!!";
+        writeInbound(authMsg);
+
+        ControlMessage response = readOutbound();
+        assertNotNull(response);
+        assertEquals("response", response.type);
+        assertEquals("reject", response.action);
+        assertFalse("Channel should be closed", channel.isActive());
+    }
+
+    @Test
+    public void testAuthorizationAcceptedWhenAuthNotEnabled() {
+        WslServer.Configuration noAuthConfig = new WslServer.Configuration();
+        WsProxyControlHandler noAuthHandler = new WsProxyControlHandler(workerGroup, noAuthConfig);
+        EmbeddedChannel noAuthChannel = new EmbeddedChannel(new WsProxyControlCodec(), noAuthHandler);
+
+        try {
+            // hello has no nonce when the server does not require auth
+            TextWebSocketFrame helloFrame = noAuthChannel.readOutbound();
+            assertNotNull(helloFrame);
+            ControlMessage hello = gson.fromJson(helloFrame.text(), ControlMessage.class);
+            helloFrame.release();
+            assertEquals("hello", hello.type);
+            assertNull(hello.token);
+
+            ControlMessage authMsg = new ControlMessage();
+            authMsg.type = "authorization";
+            authMsg.token = "any-token-is-ignored";
+            noAuthChannel.writeInbound(new TextWebSocketFrame(gson.toJson(authMsg)));
+
+            TextWebSocketFrame respFrame = noAuthChannel.readOutbound();
+            assertNotNull(respFrame);
+            ControlMessage resp = gson.fromJson(respFrame.text(), ControlMessage.class);
+            respFrame.release();
+            assertEquals("authorized", resp.type);
+            assertTrue("Channel should stay open", noAuthChannel.isActive());
+        } finally {
+            noAuthChannel.close();
+        }
+    }
+
+    @Test
+    public void testAuthResultIsLogged() {
+        ListAppender<ILoggingEvent> appender = attachAppender();
+        try {
+            ControlMessage hello = readOutbound();
+            byte[] nonce = Base64.getDecoder().decode(hello.token);
+
+            ControlMessage authMsg = new ControlMessage();
+            authMsg.type = "authorization";
+            authMsg.token = new ControlAuthBuilder()
+                    .setSecret(config.proxyUid)
+                    .setNonce(nonce)
+                    .build();
+            writeInbound(authMsg);
+            readOutbound();
+
+            assertTrue("Success should be logged at INFO", appender.list.stream()
+                    .anyMatch(e -> e.getLevel() == Level.INFO
+                            && e.getFormattedMessage().contains("authorized successfully")));
+
+            appender.list.clear();
+
+            ControlMessage badMsg = new ControlMessage();
+            badMsg.type = "authorization";
+            badMsg.token = "wrong-token";
+            writeInbound(badMsg);
+            readOutbound();
+
+            assertTrue("Failure should be logged at WARN", appender.list.stream()
+                    .anyMatch(e -> e.getLevel() == Level.WARN
+                            && e.getFormattedMessage().contains("Authorization failed")));
+        } finally {
+            detachAppender(appender);
+        }
+    }
+
+    @Test
+    public void testConstructorTraceDoesNotLeakConfig() {
+        ListAppender<ILoggingEvent> appender = attachAppender();
+        try {
+            WslServer.Configuration leaky = new WslServer.Configuration();
+            leaky.proxyUid = "top-secret-uid";
+            leaky.sslKeyPassword = "top-secret-pass";
+            new WsProxyControlHandler(workerGroup, leaky);
+
+            assertTrue("Secrets must not appear in the constructor trace", appender.list.stream()
+                    .noneMatch(e -> e.getFormattedMessage().contains("top-secret")));
+        } finally {
+            detachAppender(appender);
+        }
+    }
+
+    private static ListAppender<ILoggingEvent> attachAppender() {
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        ((ch.qos.logback.classic.Logger) LoggerFactory.getLogger(WsProxyControlHandler.class)).addAppender(appender);
+        return appender;
+    }
+
+    private static void detachAppender(ListAppender<ILoggingEvent> appender) {
+        ((ch.qos.logback.classic.Logger) LoggerFactory.getLogger(WsProxyControlHandler.class)).detachAppender(appender);
     }
 }

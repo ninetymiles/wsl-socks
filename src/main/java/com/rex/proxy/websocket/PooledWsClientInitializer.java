@@ -42,24 +42,41 @@ public class PooledWsClientInitializer extends ChannelInitializer<SocketChannel>
         sLogger.trace("<init>");
         mConfig = config;
 
-        if ("wss".equalsIgnoreCase(mConfig.proxyUri.getScheme())) {
-            try {
-                SslContextBuilder builder = SslContextBuilder.forClient();
-                // An omitted value defaults to verifying the server certificate
-                if (Boolean.FALSE.equals(mConfig.proxyCertVerify)) {
-                    builder.trustManager(InsecureTrustManagerFactory.INSTANCE);
-                }
-                mSslContext = builder.build();
-            } catch (SSLException ex) {
-                sLogger.warn("Failed to init ssl - {}", ex.getClass().getSimpleName());
-                sLogger.debug("Failed to init ssl", ex);
-            }
+        try {
+            mSslContext = buildSslContext();
+        } catch (SSLException ex) {
+            // Never fall back to a plaintext pipeline when wss was requested
+            throw new IllegalStateException("Failed to init ssl", ex);
         }
+    }
+
+    /**
+     * Build the client SSL context, null for a plain ws scheme.
+     * Visible for tests and validated eagerly when the pool is initialized.
+     */
+    static SslContext createSslContext(WslLocal.Configuration config) throws SSLException {
+        if (!"wss".equalsIgnoreCase(config.proxyUri.getScheme())) {
+            return null;
+        }
+        SslContextBuilder builder = SslContextBuilder.forClient();
+        // An omitted value defaults to verifying the server certificate
+        if (Boolean.FALSE.equals(config.proxyCertVerify)) {
+            builder.trustManager(InsecureTrustManagerFactory.INSTANCE);
+        }
+        return builder.build();
+    }
+
+    SslContext buildSslContext() throws SSLException {
+        return createSslContext(mConfig);
     }
 
     @Override // ChannelInitializer
     protected void initChannel(SocketChannel ch) throws Exception {
         sLogger.trace("Initialize pooled WebSocket channel: {}", ch);
+
+        if (mSslContext == null && "wss".equalsIgnoreCase(mConfig.proxyUri.getScheme())) {
+            throw new SSLException("SSL context unavailable for wss");
+        }
 
         final Promise<Channel> ready = ch.eventLoop().newPromise();
         ch.attr(ATTR_READY).set(ready);

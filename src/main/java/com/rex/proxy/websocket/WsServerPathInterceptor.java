@@ -5,10 +5,13 @@ import com.rex.proxy.websocket.control.WsProxyControlCodec;
 import io.netty.channel.*;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
+import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.List;
 
 /**
  * Handle received http requests
@@ -34,6 +37,13 @@ public class WsServerPathInterceptor extends SimpleChannelInboundHandler<FullHtt
         if (mConfig.proxyPath == null || request.uri().startsWith(mConfig.proxyPath)) {
             sLogger.debug("channel {} handshaker websocket", ctx.channel().remoteAddress());
 
+            if (!hasProxySubProtocol(request)) {
+                sLogger.warn("Missing subprotocol {} from {}", WsProxyProtocol.SUB_PROTOCOL, ctx.channel().remoteAddress());
+                ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.BAD_REQUEST))
+                    .addListener(ChannelFutureListener.CLOSE);
+                return;
+            }
+
             ctx.pipeline()
                     .addLast(new WebSocketServerProtocolHandler(request.uri(), WsProxyProtocol.SUB_PROTOCOL, true))
                     .addLast(new SimpleUserEventChannelHandler<WebSocketServerProtocolHandler.HandshakeComplete>() {
@@ -57,6 +67,22 @@ public class WsServerPathInterceptor extends SimpleChannelInboundHandler<FullHtt
         sLogger.warn("invalid path {} from {}", request.uri(), ctx.channel().remoteAddress());
         ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.NOT_FOUND))
             .addListener(ChannelFutureListener.CLOSE);
+    }
+
+    /**
+     * The client must offer the proxy subprotocol. The header may appear multiple
+     * times and each value may contain a comma separated list.
+     */
+    private static boolean hasProxySubProtocol(FullHttpRequest request) {
+        List<String> values = request.headers().getAll(HttpHeaderNames.SEC_WEBSOCKET_PROTOCOL);
+        for (String value : values) {
+            for (String token : value.split(",")) {
+                if (WsProxyProtocol.SUB_PROTOCOL.equals(token.trim())) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     @Override // SimpleChannelInboundHandler

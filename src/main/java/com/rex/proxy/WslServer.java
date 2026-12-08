@@ -21,7 +21,8 @@ import org.slf4j.LoggerFactory;
 import javax.net.ssl.SSLException;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.security.cert.Certificate;
@@ -84,8 +85,6 @@ public class WslServer {
             builder.append(" ssl:").append(ssl);
             builder.append(" sslCert:").append(sslCert);
             builder.append(" sslKey:").append(sslKey);
-            builder.append(" sslKeyPassword:").append(sslKeyPassword);
-            builder.append(" proxyUid:").append(proxyUid);
             builder.append(" proxyPath:").append(proxyPath);
             builder.append(">");
             return builder.toString();
@@ -131,14 +130,12 @@ public class WslServer {
         SslContext sslContext = null; // Make sure always update it
         if (Boolean.TRUE.equals(mConfig.ssl)) {
             if (mConfig.sslCert != null && mConfig.sslKey != null) {
-                try {
-                    FileInputStream is = new FileInputStream(mConfig.sslCert);
+                try (FileInputStream is = new FileInputStream(mConfig.sslCert)) {
                     Certificate cert = CertificateFactory.getInstance("X.509").generateCertificate(is);
                     sLogger.info("Cert s:{}", ((X509Certificate) cert).getSubjectX500Principal().getName());
                     sLogger.info("     i:{}", ((X509Certificate) cert).getIssuerX500Principal().getName());
-                } catch (FileNotFoundException | CertificateException e) {
-                    sLogger.warn("Failed to load certificate - {}", e.getClass().getSimpleName());
-                    sLogger.debug("Failed to load certificate", e);
+                } catch (IOException | CertificateException e) {
+                    throw new IllegalStateException("Failed to load certificate", e);
                 }
 
                 SslContextBuilder sslCtxBuilder = (mConfig.sslKeyPassword != null) ?
@@ -147,8 +144,7 @@ public class WslServer {
                 try {
                     sslContext = sslCtxBuilder.build();
                 } catch (SSLException ex) {
-                    sLogger.warn("Failed to init ssl - {}", ex.getClass().getSimpleName());
-                    sLogger.debug("Failed to init ssl", ex);
+                    throw new IllegalStateException("Failed to init ssl", ex);
                 }
             } else {
                 try {
@@ -156,12 +152,8 @@ public class WslServer {
                     sLogger.info("Cert s:{}", ssc.cert().getSubjectX500Principal().getName());
                     sLogger.info("     i:{}", ssc.cert().getIssuerX500Principal().getName());
                     sslContext = SslContextBuilder.forServer(ssc.key(), ssc.cert()).build();
-                } catch (CertificateException ex) {
-                    sLogger.warn("Failed to generate self-signed certificate - {}", ex.getClass().getSimpleName());
-                    sLogger.debug("Failed to generate self-signed certificate", ex);
-                } catch (SSLException ex) {
-                    sLogger.warn("Failed to init ssl - {}", ex.getClass().getSimpleName());
-                    sLogger.debug("Failed to init ssl", ex);
+                } catch (CertificateException | SSLException ex) {
+                    throw new IllegalStateException("Failed to init ssl", ex);
                 }
             }
         }
@@ -184,6 +176,9 @@ public class WslServer {
                 .syncUninterruptibly();
 
         SocketAddress sockAddr = mChannelFuture.channel().localAddress();
+        if (mConfig.proxyUid == null && !isLoopback(sockAddr)) {
+            sLogger.warn("Listening on {} without proxyUid - this proxy accepts unauthenticated clients", sockAddr);
+        }
         sLogger.info("Listening on {}", sockAddr);
         mRunning.set(true);
         return this;
@@ -218,6 +213,14 @@ public class WslServer {
         shutdownGroup(boss);
         shutdownGroup(worker);
         return this;
+    }
+
+    private static boolean isLoopback(SocketAddress address) {
+        if (!(address instanceof InetSocketAddress)) {
+            return false;
+        }
+        InetAddress addr = ((InetSocketAddress) address).getAddress();
+        return addr != null && addr.isLoopbackAddress();
     }
 
     private void ensureGroups() {

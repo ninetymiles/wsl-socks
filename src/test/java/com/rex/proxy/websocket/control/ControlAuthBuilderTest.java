@@ -5,7 +5,9 @@ import org.junit.Test;
 import java.util.Base64;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertTrue;
 
 public class ControlAuthBuilderTest {
 
@@ -173,5 +175,35 @@ public class ControlAuthBuilderTest {
 
         assertNotEquals("Different ports should produce different tokens in old protocol",
                 token1, token2);
+    }
+
+    @Test
+    public void testNonAsciiAddressAndSecretUseUtf8() {
+        // Fixed value computed with UTF-8 bytes, guards the cross platform encoding contract
+        String token = new ControlAuthBuilder()
+                .setSecret("密钥")
+                .setNonce(NONCE)
+                .setAddress("例子.example")
+                .setPort(443)
+                .build();
+        assertEquals("IC3x2/tK94XBWbpBS6VsdM6zqfnhtl0BS1eExjAt+t4=", token);
+    }
+
+    @Test
+    public void testMatches() {
+        String token = new ControlAuthBuilder()
+                .setSecret(SECRET)
+                .setNonce(NONCE)
+                .build();
+
+        assertTrue(ControlAuthBuilder.matches(token, token));
+        assertFalse(ControlAuthBuilder.matches(null, token));
+        assertFalse(ControlAuthBuilder.matches(token, null));
+        assertFalse(ControlAuthBuilder.matches(token, "not-base64!!"));
+        assertFalse(ControlAuthBuilder.matches(token, "AAAA"));
+        assertFalse(ControlAuthBuilder.matches(token, new ControlAuthBuilder()
+                .setSecret("OTHER")
+                .setNonce(NONCE)
+                .build()));
     }
 }

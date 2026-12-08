@@ -21,6 +21,8 @@ import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import javax.net.ssl.SSLException;
+
 /**
  * Manages one global WebSocket connection pool towards the proxy server.
  * A pooled connection can serve any target, the target address is only carried in the connect message.
@@ -70,6 +72,16 @@ public class WebSocketChannelPoolManager {
 
         mConfig = config;
         mIdleSeconds = config.poolIdleSeconds;
+
+        // Validate the SSL context once here so a broken wss setup fails at start
+        // instead of repeatedly when each pooled channel is created.
+        if (config.proxyUri != null && "wss".equalsIgnoreCase(config.proxyUri.getScheme())) {
+            try {
+                PooledWsClientInitializer.createSslContext(config);
+            } catch (SSLException ex) {
+                throw new IllegalStateException("Failed to init ssl", ex);
+            }
+        }
 
         String wsHost = config.proxyUri.getHost();
         int wsPort = config.proxyUri.getPort();

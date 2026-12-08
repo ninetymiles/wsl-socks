@@ -1,11 +1,15 @@
 package com.rex.proxy.websocket;
 
 import com.rex.proxy.WslLocal;
+import io.netty.handler.ssl.SslContext;
 import org.junit.Test;
 
 import java.net.URI;
 
+import javax.net.ssl.SSLException;
+
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 
 public class PooledWsClientInitializerTest {
 
@@ -18,5 +22,20 @@ public class PooledWsClientInitializerTest {
 
         // Must not NPE, the missing value defaults to verifying the server certificate
         new PooledWsClientInitializer(config);
+    }
+
+    @Test
+    public void testSslFailureDoesNotFallBackToPlaintext() {
+        WslLocal.Configuration config = new WslLocal.Configuration();
+        config.proxyUri = URI.create("wss://127.0.0.1:443/");
+
+        // A failed SSL context must fail the initializer instead of leaving mSslContext null,
+        // which would silently configure a plaintext pipeline for a wss target.
+        assertThrows(IllegalStateException.class, () -> new PooledWsClientInitializer(config) {
+            @Override
+            SslContext buildSslContext() throws SSLException {
+                throw new SSLException("broken ssl");
+            }
+        });
     }
 }

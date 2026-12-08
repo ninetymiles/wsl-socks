@@ -86,7 +86,7 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 ### Requirement: WebSocket 隧道建链
 
-客户端 SHALL 在 WebSocket 握手时使用子协议 `com.rex.websocket.protocol.proxy2`；服务端 SHALL 声明支持该子协议。服务端 SHALL 支持按 `proxyPath` 前缀过滤升级请求，支持可选 TLS，支持指定 PEM 证书与 PKCS#8 私钥，未指定证书时自动生成自签名证书。服务端 SHALL 继续接受不支持连接复用的旧客户端：每条 WebSocket 只发送一次 `connect`、逐请求携带 token、不发送 `disconnect`。
+客户端 SHALL 在 WebSocket 握手时使用子协议 `com.rex.websocket.protocol.proxy2`；服务端 SHALL 声明支持该子协议，并 SHALL 校验客户端提供的子协议包含 `proxy2`，缺失或不匹配时拒绝握手。服务端 SHALL 支持按 `proxyPath` 前缀过滤升级请求，支持可选 TLS，支持指定 PEM 证书与 PKCS#8 私钥，未指定证书时自动生成自签名证书。SSL context 或证书加载失败时 SHALL 拒绝建链，不得退回明文。`proxyCertVerify` 的默认值语义见「WSS 证书校验默认值」要求。服务端在绑定非 loopback 地址且未配置 `proxyUid` 时 SHALL 输出启动 WARN。服务端 SHALL 继续接受不支持连接复用的旧客户端：每条 WebSocket 只发送一次 `connect`、逐请求携带 token、不发送 `disconnect`。
 
 #### Scenario: 路径不匹配
 
@@ -102,6 +102,22 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 - **WHEN** `proxyUri` 使用 `wss` 且 `proxyCertVerify=false`
 - **THEN** 客户端接受任意服务端证书
+
+#### Scenario: SSL 初始化失败
+
+- **WHEN** 证书或私钥加载失败，或 SSL context 初始化失败
+- **THEN** 客户端拒绝建链，服务端拒绝启动
+- **AND** 不得在不启用 TLS 的情况下继续连接或监听
+
+#### Scenario: 缺少 proxy2 子协议
+
+- **WHEN** 客户端握手未提供 `com.rex.websocket.protocol.proxy2` 子协议
+- **THEN** 服务端拒绝握手并关闭连接，不进入控制协议
+
+#### Scenario: 非 loopback 且未启用授权
+
+- **WHEN** 服务端绑定非 loopback 地址且未配置 `proxyUid`
+- **THEN** 启动时输出一条明确的 `WARN`，说明当前为无认证代理
 
 #### Scenario: 旧客户端建链
 
@@ -205,7 +221,7 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 ### Requirement: 隧道授权
 
-启用 `proxyUid` 时，系统 SHALL 使用 HMAC-SHA256 校验客户端身份，并同时支持连接级授权与逐请求授权两种模式。
+启用 `proxyUid` 时，系统 SHALL 使用 HMAC-SHA256 校验客户端身份，并同时支持连接级授权与逐请求授权两种模式。HMAC 输入 SHALL 使用 UTF-8 编码；token 比较 SHALL 使用恒定时间比较；nonce SHALL 使用 `SecureRandom` 生成。
 
 #### Scenario: 连接级授权
 
@@ -222,11 +238,22 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 - **WHEN** 未配置 `proxyUid`
 - **THEN** 服务端不校验 token，直接处理建链请求
 
+#### Scenario: 未启用授权时收到 authorization
+
+- **WHEN** 未配置 `proxyUid` 且客户端发送 `authorization`
+- **THEN** 服务端忽略 token 并直接回复 `{"type":"authorized"}`
+- **AND** 后续 `connect` 不需要 token，认证策略完全以服务端配置为准
+
 #### Scenario: 池化连接首次建链前完成授权
 
 - **WHEN** 启用 `proxyUid`，且客户端为本次请求新建了一条 WebSocket 连接
 - **THEN** 客户端先等待 `hello`、发送 `authorization` 并收到 `authorized`，之后才发送 `connect`
 - **AND** 复用已授权的连接时不重复执行 hello 与授权流程
+
+#### Scenario: 非 ASCII 主机名
+
+- **WHEN** `connect.address` 包含非 ASCII 字符
+- **THEN** 客户端与服务端都使用 UTF-8 计算逐请求 token，计算结果一致
 
 #### Scenario: 授权失败
 
