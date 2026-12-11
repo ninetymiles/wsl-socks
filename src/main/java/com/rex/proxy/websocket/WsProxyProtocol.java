@@ -30,6 +30,12 @@ public final class WsProxyProtocol {
      */
     public static final int TARGET_IDLE_SECONDS = 900;
 
+    /**
+     * Close an HTTP proxy inbound connection that sends nothing during the handshake.
+     * The handler is removed once the tunnel is established, it never applies to the tunnel.
+     */
+    public static final int HTTP_HANDSHAKE_TIMEOUT_SECONDS = 30;
+
     private WsProxyProtocol() {
     }
 }

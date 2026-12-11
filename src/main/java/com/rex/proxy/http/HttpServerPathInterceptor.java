@@ -7,10 +7,13 @@ import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.*;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.codec.http.*;
+import io.netty.handler.timeout.ReadTimeoutHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -19,15 +22,20 @@ import java.util.regex.Pattern;
  * Handle received http requests
  * Connect target host with websocket protocol
  */
-@ChannelHandler.Sharable
 public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullHttpRequest> {
 
     private static final Logger sLogger = LoggerFactory.getLogger(HttpServerPathInterceptor.class);
 
     public static final String REGEX_CONNECT = "(.+):([0-9]+)"; // server.example.com:443 or 127.0.0.1:443
+    private static final Pattern PATTERN_CONNECT = Pattern.compile(REGEX_CONNECT);
+
+    private static final int MIN_PORT = 1;
+    private static final int MAX_PORT = 65535;
+
+    private static final String AUTH_SCHEME = "Basic";
+    private static final String AUTH_REALM = "wsl-socks";
 
     private final WslLocal.Configuration mConfig;
-    private CredentialFactory mCredentialFactory = new CredentialFactoryBasic();
     private EventLoopGroup mGroup;
 
     public HttpServerPathInterceptor(WslLocal.Configuration config) {
@@ -54,39 +62,27 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
             return;
         }
 
-        String  addr = null;
-        int     port = -1;
-        Pattern pattern = Pattern.compile(REGEX_CONNECT);
-        Matcher matcher = pattern.matcher(request.uri());
-        if (matcher.find()) {
-            addr = matcher.group(1);
-            port = Integer.parseInt(matcher.group(2));
-            sLogger.info("CONNECT {}:{} from {}", addr, port, ctx.channel().remoteAddress());
+        String addr = null;
+        int port = -1;
+        Matcher matcher = PATTERN_CONNECT.matcher(request.uri());
+        if (matcher.matches()) {
+            addr = normalizeHost(matcher.group(1));
+            port = parsePort(matcher.group(2));
         }
-        if (addr == null || port < 0 || port > 65535) {
-            sLogger.warn("Bad-request <{}:{}> from {}", addr, port, ctx.channel().remoteAddress());
+        if (addr == null || port < MIN_PORT || port > MAX_PORT) {
+            sLogger.warn("Bad-request <{}> from {}", request.uri(), ctx.channel().remoteAddress());
             ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.BAD_REQUEST))
                     .addListener(ChannelFutureListener.CLOSE);
             return;
         }
 
-        if (mConfig.authUser != null || mConfig.authPassword != null) {
-            String auth = request.headers().get(HttpHeaderNames.PROXY_AUTHORIZATION);
-            if (auth != null && !auth.isEmpty()) {
-                String credential = mCredentialFactory.create(mConfig.authUser, mConfig.authPassword);
-                if (!credential.equalsIgnoreCase(auth)) {
-                    sLogger.warn("Proxy Authentication Failed <{}:{}> from {}", addr, port, ctx.channel().remoteAddress());
-                    ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), new HttpResponseStatus(407, "Proxy Authentication Failed")))
-                            .addListener(ChannelFutureListener.CLOSE);
-                    return;
-                }
-            } else {
-                sLogger.warn("Proxy Authentication Required <{}:{}> from {}", addr, port, ctx.channel().remoteAddress());
-                ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.PROXY_AUTHENTICATION_REQUIRED))
-                        .addListener(ChannelFutureListener.CLOSE);
-                return;
-            }
+        if (!authorize(request)) {
+            sLogger.warn("Proxy Authentication Failed or Required <{}:{}> from {}", addr, port, ctx.channel().remoteAddress());
+            writeAuthenticationRequired(ctx, request.protocolVersion());
+            return;
         }
+
+        sLogger.info("CONNECT {}:{} from {}", addr, port, ctx.channel().remoteAddress());
 
         // Capture immutable values before the async connect. The request itself is
         // released by SimpleChannelInboundHandler as soon as this method returns.
@@ -94,23 +90,6 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
         final String uri = request.uri();
 
         try {
-            InetSocketAddress address;
-            if (mConfig.proxyUri != null) {
-                String dstAddr = mConfig.proxyUri.getHost();
-                int dstPort = mConfig.proxyUri.getPort();
-                if (dstPort == -1) {
-                    if ("wss".equalsIgnoreCase(mConfig.proxyUri.getScheme())) {
-                        dstPort = 443;
-                    } else {
-                        dstPort = 80;
-                    }
-                }
-                address = InetSocketAddress.createUnresolved(dstAddr, dstPort);
-            } else {
-                address = InetSocketAddress.createUnresolved(addr, port);
-            }
-            sLogger.debug("Connect <{}>", address);
-
             Supplier<SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>> handlerFactory = () -> new SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>() {
                 @Override
                 protected void eventReceived(ChannelHandlerContext remoteCtx, WslLocal.RemoteStateEvent evt) throws Exception {
@@ -119,16 +98,12 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
                     case REMOTE_READY:
                         sLogger.info("Tunnel established {}", uri);
                         ctx.writeAndFlush(new DefaultFullHttpResponse(protocolVersion, HttpResponseStatus.OK));
-                        if (ctx.pipeline().get(HttpServerCodec.class) != null) {
-                            ctx.pipeline().remove(HttpServerCodec.class);
-                        }
-                        if (ctx.pipeline().get(HttpObjectAggregator.class) != null) {
-                            ctx.pipeline().remove(HttpObjectAggregator.class);
-                        }
+                        // The handshake timeout must stop with the HTTP decoders, it never applies to the tunnel
+                        removeIfPresent(ctx, ReadTimeoutHandler.class);
+                        removeIfPresent(ctx, HttpServerCodec.class);
+                        removeIfPresent(ctx, HttpObjectAggregator.class);
                         ctx.pipeline().remove(HttpServerPathInterceptor.this);
                         remoteCtx.pipeline().remove(this);
-                        //sLogger.trace("FINAL Local ch:{} pipeline:{}", ctx.channel(), ctx.pipeline());
-                        //sLogger.trace("FINAL Remote ch:{} pipeline:{}", remoteCtx.channel(), remoteCtx.pipeline());
                         break;
                     case REMOTE_FAILED:
                         ctx.writeAndFlush(new DefaultFullHttpResponse(protocolVersion, HttpResponseStatus.NOT_ACCEPTABLE))
@@ -142,9 +117,12 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
 
             if (mConfig.proxyUri != null) {
                 // Use connection pool for WebSocket connections
+                sLogger.debug("Tunnel {}:{} via {}", addr, port, mConfig.proxyUri);
                 PooledWebSocketConnector.connect(addr, port, ctx, handlerFactory);
             } else {
                 // Direct connection without proxy
+                sLogger.debug("Connect <{}:{}>", addr, port);
+                InetSocketAddress address = InetSocketAddress.createUnresolved(addr, port);
                 EventLoop eventLoop = (mGroup != null) ? mGroup.next() : ctx.channel().eventLoop();
                 if (eventLoop == null) {
                     sLogger.error("No event loop available");
@@ -181,14 +159,76 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
         }
     }
 
+    /**
+     * Parse the CONNECT authority, an IPv6 literal is wrapped in brackets and must be unwrapped.
+     *
+     * @return the bare host, or null when the authority is malformed
+     */
+    private static String normalizeHost(String host) {
+        if (host.isEmpty()) {
+            return null;
+        }
+        if (!host.startsWith("[")) {
+            return host;
+        }
+        if (host.length() < 3 || !host.endsWith("]")) {
+            return null;
+        }
+        return host.substring(1, host.length() - 1);
+    }
+
+    private static int parsePort(String value) {
+        try {
+            return Integer.parseInt(value);
+        } catch (NumberFormatException ex) {
+            return -1;
+        }
+    }
+
+    /**
+     * Validate the Basic proxy credential. The scheme is case insensitive, the Base64 token is not.
+     */
+    private boolean authorize(FullHttpRequest request) {
+        if (mConfig.authUser == null && mConfig.authPassword == null) {
+            return true;
+        }
+
+        String header = request.headers().get(HttpHeaderNames.PROXY_AUTHORIZATION);
+        if (header == null) {
+            return false;
+        }
+        int separator = header.indexOf(' ');
+        if (separator <= 0 || separator == header.length() - 1) {
+            return false;
+        }
+        if (!AUTH_SCHEME.equalsIgnoreCase(header.substring(0, separator))) {
+            return false;
+        }
+        String token = header.substring(separator + 1).trim();
+        return basicCredential(mConfig.authUser, mConfig.authPassword).equals(token);
+    }
+
+    private static String basicCredential(String user, String password) {
+        String credential = user + ":" + password;
+        return Base64.getEncoder().encodeToString(credential.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void writeAuthenticationRequired(ChannelHandlerContext ctx, HttpVersion version) {
+        FullHttpResponse response = new DefaultFullHttpResponse(version, HttpResponseStatus.PROXY_AUTHENTICATION_REQUIRED);
+        response.headers().set(HttpHeaderNames.PROXY_AUTHENTICATE, AUTH_SCHEME + " realm=\"" + AUTH_REALM + "\"");
+        ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
+    }
+
+    private static void removeIfPresent(ChannelHandlerContext ctx, Class<? extends ChannelHandler> type) {
+        if (ctx.pipeline().get(type) != null) {
+            ctx.pipeline().remove(type);
+        }
+    }
+
     @Override // SimpleChannelInboundHandler
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
         //sLogger.warn("HttpServerPathInterceptor caught exception\n", cause);
         sLogger.debug("{}", cause.toString());
         ctx.close();
-    }
-
-    public void setCredentialFactory(CredentialFactory factory) {
-        mCredentialFactory = factory;
     }
 }

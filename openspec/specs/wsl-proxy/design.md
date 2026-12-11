@@ -237,15 +237,16 @@ WslLocal 入站
 | 目标连接空闲 | 900s | 否 | `TARGET_IDLE_SECONDS` |
 | 目标 TCP 连接超时 | 15000ms | 否 | 服务端 Bootstrap |
 | 本地 SOCKS 空闲 | 900s | 否 | `SocksServerInitializer` |
-| 本地 HTTP 空闲 | 无 | 否 | `HttpServerInitializer` |
-| 等待 hello/authorized | 无 | — | `WsClientHandler` 只在发出 `connect` 后计时 |
+| 本地 HTTP 隧道空闲 | 无 | 否 | `HttpServerInitializer`，建链后无空闲关闭 |
+| HTTP 握手读超时 | 30s | 否 | `HttpServerInitializer`；建链后随 HTTP 解码层移除，不作用于隧道 |
+| 等待 hello/authorized | 10s | 否 | `WsChannelAuthenticator`，WebSocket 握手完成后计时 |
 
 ## Error and Logging Semantics
 
 - 入站映射：SOCKS5 `CONNECT` 失败 → FAILURE + 关闭；HTTP `CONNECT` 失败 → 406 + 关闭；非 CONNECT → 405；HTTP 认证失败/缺失 → 407。
 - 隧道失败：`failure` 只结束本次目标隧道，WebSocket 与授权保留并归还池；`reject` 关闭 WebSocket。两条路径客户端都用 `REMOTE_FAILED` 关闭本地连接。
 - 日志级别：`INFO` 关键生命周期，`WARN/ERROR` 需要关注的异常，`DEBUG` 排障，`TRACE` 协议细节；生产默认 INFO。
-- 当前实现中，部分正常关闭仍以 WARN 记录（客户端连接丢失、服务端连接丢失）；`HttpServerPathInterceptor` 在 DEBUG 打印 `Proxy-Authorization` 与 credential；`WslServer.Configuration.toString()` 包含 `proxyUid`/`sslKeyPassword`，会被 `WsProxyControlHandler` 构造函数的 TRACE 日志间接输出。这些属于 Known gaps。
+- 当前实现中，部分正常关闭仍以 WARN 记录（客户端连接丢失、服务端连接丢失）。HTTP 入站认证失败分支只记录目标地址与来源，不打印 `Proxy-Authorization` 或凭据；`WslServer.Configuration.toString()` 也不输出 `proxyUid`/`sslKeyPassword`（见 G18）。剩余仅“正常关闭以 WARN 记录”一项。
 
 ## Compatibility
 
@@ -303,6 +304,7 @@ WslLocal 入站
 | 超时 / 重试 | `WsChannelAuthenticatorTest`、`testReusedConnectionRetriedAfterConnectTimeout` | 无 |
 | 控制消息异常 | `WsProxyControlCodecTest`、`WsControlMessageContractTest`（非法 JSON、`null`、未知 action） | 重复 hello（规范未定义） |
 | 关闭传播 | 目标关闭 → 客户端、关闭后复用（`testTargetClosedSendsClosedEventAndKeepsWebSocket`、`testTargetClosedPropagatesEofAndKeepsPooledConnection`） | WS 关闭 → 目标、本地 abort（部分） |
+| HTTP 入站 | `HttpServerPathInterceptorTest`（405、407 含挑战头、400 边界、IPv6、隧道 `failure`→406、双向数据、握手期读超时） | 握手期 `autoRead` 与管线切换顺序 |
 
 测试质量问题已清理：`WsProxyControlHandlerAuthTest` 不再访问 `www.example.com`；固定端口改为临时端口；测试中不再使用 `Thread.sleep`（改为 latch/future 或带截止时间的轮询）；`WslLocalTest.testAuth` 在 `@After` 恢复全局 `Authenticator`。消息记录器已抽取为 `RecordingWebSocketClient` 共享夹具。
 

@@ -60,7 +60,7 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 ### Requirement: 本地 HTTP 代理入站
 
-本地代理 SHALL 支持 `bindProtocol=http` 的 HTTP 代理模式，仅接受 `CONNECT` 方法，并可选启用 Basic 代理认证。
+本地代理 SHALL 支持 `bindProtocol=http` 的 HTTP 代理模式，仅接受 `CONNECT` 方法，并可选启用 Basic 代理认证。同一入站连接 SHALL 只承载一个 `CONNECT` 隧道。
 
 #### Scenario: CONNECT 建链
 
@@ -68,15 +68,46 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 - **AND** 未启用认证或 `Proxy-Authorization` 校验通过
 - **THEN** 本地端建立隧道，成功后返回 `200 OK` 并切换为纯 TCP 转发
 
+#### Scenario: CONNECT 直连
+
+- **WHEN** 未配置 `proxyUri`
+- **THEN** 本地端直接连接目标，成功后返回 `200 OK` 并切换为纯 TCP 转发
+- **AND** 连接失败时返回 `406 Not Acceptable` 并关闭连接
+
 #### Scenario: 非 CONNECT 请求
 
 - **WHEN** 客户端使用 `CONNECT` 以外的方法
 - **THEN** 返回 `405 Method Not Allowed` 并关闭连接
 
+#### Scenario: 非法 CONNECT 请求
+
+- **WHEN** `CONNECT` 的目标不是完整的 `host:port` 形式，或端口不是 `1..65535` 范围内的十进制数
+- **THEN** 返回 `400 Bad Request` 并关闭连接
+- **AND** 不得建立任何下游连接
+
+#### Scenario: IPv6 目标
+
+- **WHEN** 客户端发送 `CONNECT [::1]:443`
+- **THEN** 本地端以裸地址 `::1` 与端口 443 作为目标
+- **AND** 隧道请求中的 `address` 字段为 `::1`，不带方括号
+
+#### Scenario: 一个入站连接只承载一个隧道
+
+- **WHEN** 某个入站连接已成功建立 `CONNECT` 隧道
+- **THEN** 该连接的后续字节全部作为隧道数据转发，不再按 HTTP 请求解析
+- **AND** 本地端不支持在同一入站连接上发起第二个 `CONNECT`
+
+#### Scenario: 认证通过
+
+- **WHEN** 已配置 `authUser` 与 `authPassword`，请求携带 `Proxy-Authorization`
+- **THEN** scheme 与 `Basic` 按大小写不敏感比较，token 与配置生成的 Base64 凭据精确相等时通过认证
+- **AND** 未配置认证时不要求该头
+
 #### Scenario: 认证失败或缺失
 
-- **WHEN** 已配置认证但请求缺少或携带错误的 `Proxy-Authorization`
+- **WHEN** 已配置认证但请求缺少 `Proxy-Authorization`，或 scheme 不是 `Basic`，或 token 不匹配、无法解析
 - **THEN** 返回 `407` 并关闭连接
+- **AND** `407` 响应携带 `Proxy-Authenticate: Basic realm="wsl-socks"`
 - **AND** 不得继续建立目标连接或消费目标侧资源
 
 #### Scenario: 目标不可达
@@ -499,7 +530,8 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 - **WHEN** 连接进入空闲状态
 - **THEN** 池中连接空闲 900 秒后关闭（`poolIdleSeconds`），服务端 WebSocket 全空闲 3600 秒后关闭（`serverIdleSeconds`，0 禁用），目标连接空闲 900 秒后关闭，本地 SOCKS 连接空闲 900 秒后关闭
-- **AND** 本地 HTTP 入站当前没有空闲关闭
+- **AND** 本地 HTTP 入站在握手期连续 30 秒未读到数据时关闭该连接
+- **AND** HTTP 入站建链成功后不再因空闲被本地关闭，读超时只作用于握手期
 
 #### Scenario: 入站失败映射
 
