@@ -110,6 +110,28 @@ bindAddress=0.0.0.0
 bindPort=9777
 ```
 
+#### IPv6 only deployment
+
+The default `bindAddress=0.0.0.0` only listens on IPv4. To accept IPv6 clients, bind an IPv6 address explicitly:
+
+```
+bindAddress=::
+bindPort=9777
+```
+
+Then point the local config at that endpoint, either with an IPv6 literal or with a host name that has an AAAA record:
+
+```
+proxyUri=ws://[2001:db8::1]:9777
+```
+
+Two constraints to keep in mind:
+
+- The local side does not send a TLS SNI for an IP literal (RFC 6066 does not allow IP addresses in SNI). Use a host name if the server selects certificates or routes by SNI.
+- Target addresses are resolved by the server, not by the local side. A server with IPv6 connectivity only cannot reach IPv4-only targets; such requests end with `406` on the HTTP inbound or a SOCKS5 `FAILURE`. Provide NAT64/DNS64, a dual-stack server, or a target that has an AAAA record.
+
+Binding `::` accepts IPv4 clients only when the operating system allows IPv4-mapped addresses (`IPV6_V6ONLY`); when in doubt, bind a specific address.
+
 #### Basic SSL support
 
 Deploy WslServer with SSL support can secure the connection, just need set property 'ssl' to true. Default will auto generate self-signed certificate for SSL handshake.

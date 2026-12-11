@@ -97,13 +97,28 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
                     switch (evt) {
                     case REMOTE_READY:
                         sLogger.info("Tunnel established {}", uri);
-                        ctx.writeAndFlush(new DefaultFullHttpResponse(protocolVersion, HttpResponseStatus.OK));
-                        // The handshake timeout must stop with the HTTP decoders, it never applies to the tunnel
-                        removeIfPresent(ctx, ReadTimeoutHandler.class);
-                        removeIfPresent(ctx, HttpServerCodec.class);
-                        removeIfPresent(ctx, HttpObjectAggregator.class);
-                        ctx.pipeline().remove(HttpServerPathInterceptor.this);
+                        // This event is fired on the WebSocket event loop, while the accepted socket is
+                        // owned by another one. The response and the pipeline conversion must therefore
+                        // run on the socket event loop: a client that sends its first bytes right after
+                        // the 200 would otherwise be read concurrently with the conversion and decoded
+                        // by the HTTP handlers that are being removed, losing the tunnelled data.
                         remoteCtx.pipeline().remove(this);
+                        Runnable established = () -> {
+                            if (!ctx.channel().isActive()) {
+                                return;
+                            }
+                            ctx.writeAndFlush(new DefaultFullHttpResponse(protocolVersion, HttpResponseStatus.OK));
+                            // The handshake timeout must stop with the HTTP decoders, it never applies to the tunnel
+                            removeIfPresent(ctx, ReadTimeoutHandler.class);
+                            removeIfPresent(ctx, HttpServerCodec.class);
+                            removeIfPresent(ctx, HttpObjectAggregator.class);
+                            removeIfPresent(ctx, HttpServerPathInterceptor.class);
+                        };
+                        if (ctx.channel().eventLoop().inEventLoop()) {
+                            established.run();
+                        } else {
+                            ctx.channel().eventLoop().execute(established);
+                        }
                         break;
                     case REMOTE_FAILED:
                         ctx.writeAndFlush(new DefaultFullHttpResponse(protocolVersion, HttpResponseStatus.NOT_ACCEPTABLE))

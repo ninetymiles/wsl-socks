@@ -285,6 +285,7 @@ WslLocal 入站
 | G18 | P2 | 已解决：`Configuration.toString()` 不再输出 `proxyUid`/`sslKeyPassword`，构造器 TRACE 不再打印 config | [toString](/src/main/java/com/rex/proxy/WslServer.java#L79-L90)、[constructor trace](/src/main/java/com/rex/proxy/websocket/WsProxyControlHandler.java#L61) | 由 `harden-ws-handshake` 落地 |
 | G19 | P2 | 已解决：常量统一到 `WsProxyProtocol`，删除 `WslConfig`、`Wsl.Configuration`/`Wsl.mConfig`（`WslLocal.mHttpChannelFuture` 已不存在） | [WsProxyProtocol](/src/main/java/com/rex/proxy/websocket/WsProxyProtocol.java) | 由 `cleanup-ws-lifecycle` 落地 |
 | G20 | P2 | 已解决：本地 HTTP 认证失败写 407 后立即返回，不再建立目标连接 | [HttpServerPathInterceptor](/src/main/java/com/rex/proxy/http/HttpServerPathInterceptor.java#L77-L88) | 由 `cleanup-ws-lifecycle` 落地 |
+| G21 | P1 | 未修复：`proxyCertVerify=true` 时只校验证书链，未设置 `endpointIdentificationAlgorithm("HTTPS")`，因此不校验证书主机名 | [createSslContext](/src/main/java/com/rex/proxy/websocket/PooledWsClientInitializer.java#L57-L67)、[newHandler](/src/main/java/com/rex/proxy/websocket/PooledWsClientInitializer.java#L89-L92) | 任意受信任证书都能通过校验，包括与连接主机名不符的证书；修复方式为一行 `endpointIdentificationAlgorithm("HTTPS")`，但会让“证书名与连接地址不符”的现存用法失败，故暂不修复 |
 
 ## Test Coverage
 
@@ -304,7 +305,7 @@ WslLocal 入站
 | 超时 / 重试 | `WsChannelAuthenticatorTest`、`testReusedConnectionRetriedAfterConnectTimeout` | 无 |
 | 控制消息异常 | `WsProxyControlCodecTest`、`WsControlMessageContractTest`（非法 JSON、`null`、未知 action） | 重复 hello（规范未定义） |
 | 关闭传播 | 目标关闭 → 客户端、关闭后复用（`testTargetClosedSendsClosedEventAndKeepsWebSocket`、`testTargetClosedPropagatesEofAndKeepsPooledConnection`） | WS 关闭 → 目标、本地 abort（部分） |
-| HTTP 入站 | `HttpServerPathInterceptorTest`（405、407 含挑战头、400 边界、IPv6、隧道 `failure`→406、双向数据、握手期读超时） | 握手期 `autoRead` 与管线切换顺序 |
+| HTTP 入站 | `HttpServerPathInterceptorTest`（405、407 含挑战头、400 边界、IPv6、隧道 `failure`→406、双向数据、握手期读超时）、`WslLocalTest.testWsProxyOverIpv6`（建链后立即发送的首批数据经隧道到达目标） | 客户端在 `200 OK` 之前管线化发送隧道数据（协议外行为） |
 
 测试质量问题已清理：`WsProxyControlHandlerAuthTest` 不再访问 `www.example.com`；固定端口改为临时端口；测试中不再使用 `Thread.sleep`（改为 latch/future 或带截止时间的轮询）；`WslLocalTest.testAuth` 在 `@After` 恢复全局 `Authenticator`。消息记录器已抽取为 `RecordingWebSocketClient` 共享夹具。
 

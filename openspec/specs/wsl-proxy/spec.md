@@ -23,6 +23,12 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 - **WHEN** 配置文件中 `mode=server`
 - **THEN** 进程启动 WebSocket 服务端监听 `bindAddress:bindPort`，默认 `0.0.0.0:9777`
 
+#### Scenario: 绑定 IPv6 地址
+
+- **WHEN** `bindAddress` 配置为 IPv6 字面量（例如 `::` 或 `::1`）
+- **THEN** 进程在该地址上监听，客户端可用 `ws://[<ipv6>]:<port>` 作为 `proxyUri` 连接
+- **AND** 默认值 `0.0.0.0` 只监听 IPv4，IPv6-only 环境必须显式配置
+
 #### Scenario: 配置缺失或模式未知
 
 - **WHEN** 无法读取配置文件，或 `mode` 不是 `local`/`server`

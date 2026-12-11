@@ -12,6 +12,7 @@ import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
 import okio.ByteString;
 import org.junit.After;
+import org.junit.Assume;
 import org.junit.Ignore;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
@@ -22,6 +23,7 @@ import java.io.BufferedReader;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.*;
 import java.net.Authenticator;
@@ -739,6 +741,77 @@ public class WslLocalTest {
         local.stop();
         remote.stop();
         server.close();
+    }
+
+    // Test WsProxyLocal with real WsProxyServer listening on an IPv6 literal endpoint
+    @Test
+    public void testWsProxyOverIpv6() throws Exception {
+        InetAddress ipv6Loopback;
+        try {
+            ipv6Loopback = InetAddress.getByName("::1");
+            new ServerSocket(0, 1, ipv6Loopback).close();
+        } catch (IOException ex) {
+            Assume.assumeNoException("IPv6 loopback is not available", ex);
+            return;
+        }
+        String ipv6Host = "[" + ipv6Loopback.getHostAddress() + "]";
+
+        MockWebServer server = new MockWebServer();
+        server.enqueue(new MockResponse().setResponseCode(200).setBody("HelloWorld!"));
+        server.start(ipv6Loopback, 0);
+
+        WslServer remote = new WslServer()
+                .config(new WslServer.Configuration(ipv6Loopback.getHostAddress(), 0))
+                .start();
+
+        WslLocal.Configuration localConfig = new WslLocal.Configuration();
+        localConfig.bindProtocol = "http";
+        localConfig.bindPort = 0; // auto select port
+        localConfig.proxyUri = new URI("ws://" + ipv6Host + ":" + remote.port() + "/");
+        WslLocal local = new WslLocal()
+                .config(localConfig)
+                .start();
+
+        Socket client = new Socket();
+        try {
+            client.connect(new InetSocketAddress("127.0.0.1", local.port()), 3000);
+            client.setSoTimeout(5000);
+            DataOutputStream out = new DataOutputStream(client.getOutputStream());
+            InputStream in = client.getInputStream();
+            byte[] buf = new byte[1024];
+
+            out.write(("CONNECT " + ipv6Host + ":" + server.getPort() + " HTTP/1.1\r\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            out.write(("Host: " + ipv6Host + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+            out.flush();
+
+            StringBuilder head = new StringBuilder();
+            while (!head.toString().contains("\r\n\r\n")) {
+                int length = in.read(buf);
+                assertTrue("connection closed before the CONNECT response", length > 0);
+                head.append(new String(buf, 0, length, StandardCharsets.UTF_8));
+            }
+            assertTrue(head.toString(), head.toString().startsWith("HTTP/1.1 200"));
+
+            out.write("GET / HTTP/1.1\r\nHost: whatever\r\nConnection: close\r\n\r\n"
+                    .getBytes(StandardCharsets.UTF_8));
+            out.flush();
+
+            StringBuilder received = new StringBuilder();
+            while (!received.toString().contains("HelloWorld!")) {
+                int length = in.read(buf);
+                if (length < 0) {
+                    break;
+                }
+                received.append(new String(buf, 0, length, StandardCharsets.UTF_8));
+            }
+            assertTrue(received.toString(), received.toString().contains("HelloWorld!"));
+        } finally {
+            client.close();
+            local.stop();
+            remote.stop();
+            server.close();
+        }
     }
 
     // Test WsProxyLocal connect TLS WsProxyServer with self-signed certificate
