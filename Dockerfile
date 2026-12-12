@@ -24,8 +24,10 @@ FROM eclipse-temurin:8-jre
 ARG VER
 LABEL name="wsl-socks" version="${VER}"
 
-# Copy the distribution from builder stage
-COPY --from=builder /workspace/build/distributions/wsl-socks-${VER}.tar /usr/local/
+# Copy the distribution from builder stage, then extract it (COPY does not unpack archives)
+COPY --from=builder /workspace/build/distributions/wsl-socks-${VER}.tar /tmp/
+RUN tar -xf /tmp/wsl-socks-${VER}.tar -C /usr/local && \
+    rm -f /tmp/wsl-socks-${VER}.tar
 RUN ln -nfs /usr/local/wsl-socks-${VER} /usr/local/wsl-socks
 
 ENTRYPOINT ["/usr/local/wsl-socks/bin/wsl-socks"]
