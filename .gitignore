@@ -1,4 +1,5 @@
 .*
+!.dockerignore
 *.iml
 AGENTS.local.md
 

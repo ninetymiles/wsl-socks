@@ -58,4 +58,4 @@
 - `./gradlew test` - 仅运行单元测试
 - `./gradlew distTar -Pversion=<ver>` - 生成 `build/distributions/` 分发包
 - `./runLocal.sh` / `./runServer.sh` - 以 `dist/local.properties` 或 `dist/server.properties` 启动
-- `docker build --build-arg VER=<ver> -t wsl-socks .` - 构建镜像
+- `./gradlew distTar -Pversion=<ver>` && `docker build --build-arg VER=<ver> -t wsl-socks .` - 构建镜像

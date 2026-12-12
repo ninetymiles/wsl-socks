@@ -1,0 +1,26 @@
+# Version control and IDE/local tooling
+.git
+.gradle
+.idea
+.vscode
+.settings
+.classpath
+.project
+.screenshots
+.DS_Store
+
+# Local-only files: credentials, logs, agent notes
+.authfile.*
+*.log
+AGENTS.local.md
+
+# Not needed to build the runtime image
+bin
+dist
+docs
+openspec
+third-party
+
+# Only the prebuilt distribution archive is consumed by the Dockerfile
+build/*
+!build/distributions
