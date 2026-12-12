@@ -2,7 +2,7 @@
 
 This file is used to list changes made in each version of the WsProxy project.
 
-## v1.7.0 (20260611)
+## v1.7.0 (20261212)
 
 - Support channel pool
 
