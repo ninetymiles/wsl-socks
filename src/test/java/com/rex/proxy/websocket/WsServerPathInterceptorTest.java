@@ -53,6 +53,31 @@ public class WsServerPathInterceptorTest {
         }
     }
 
+    @Test
+    public void testInvalidPathNotFoundCarriesNoBody() {
+        NioEventLoopGroup group = new NioEventLoopGroup(1);
+        EmbeddedChannel channel = null;
+        try {
+            WslServer.Configuration config = new WslServer.Configuration();
+            config.proxyPath = "/ws";
+            channel = new EmbeddedChannel(new WsServerPathInterceptor(group, config));
+            channel.writeInbound(upgradeRequest(WsProxyProtocol.SUB_PROTOCOL));
+            channel.runPendingTasks();
+
+            Object out = channel.readOutbound();
+            assertTrue("Expected an HTTP error response", out instanceof FullHttpResponse);
+            FullHttpResponse response = (FullHttpResponse) out;
+            assertEquals(HttpResponseStatus.NOT_FOUND, response.status());
+            assertEquals("0", response.headers().get(HttpHeaderNames.CONTENT_LENGTH));
+            response.release();
+        } finally {
+            if (channel != null) {
+                channel.finishAndReleaseAll();
+            }
+            group.shutdownGracefully();
+        }
+    }
+
     private static void assertRejected(String subProtocol) {
         NioEventLoopGroup group = new NioEventLoopGroup(1);
         EmbeddedChannel channel = null;
@@ -65,6 +90,7 @@ public class WsServerPathInterceptorTest {
             assertTrue("Expected an HTTP error response", out instanceof FullHttpResponse);
             FullHttpResponse response = (FullHttpResponse) out;
             assertEquals(HttpResponseStatus.BAD_REQUEST, response.status());
+            assertEquals("0", response.headers().get(HttpHeaderNames.CONTENT_LENGTH));
             response.release();
 
             channel.runPendingTasks();

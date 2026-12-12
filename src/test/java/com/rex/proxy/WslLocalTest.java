@@ -8,6 +8,7 @@ import com.rex.proxy.websocket.control.ControlMessage;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import io.netty.channel.Channel;
 import io.netty.handler.codec.socksx.v5.Socks5AddressType;
 import okhttp3.*;
 import okhttp3.mockwebserver.MockResponse;
@@ -966,5 +967,56 @@ public class WslLocalTest {
         // Shutdown everything
         proxy.stop();
         server.close();
+    }
+
+    @Test
+    public void testStartFailureReleasesResourcesAndRestarts() throws Exception {
+        ServerSocket occupied = new ServerSocket(0);
+        int port = occupied.getLocalPort();
+        WslLocal proxy = new WslLocal().config(new WslLocal.Configuration(port));
+        try {
+            proxy.start();
+            fail("Start on an occupied port should fail");
+        } catch (RuntimeException ex) {
+            // Expected, the failed start must not keep the instance unusable
+        }
+
+        occupied.close();
+        proxy.start();
+        try {
+            assertEquals("The same instance should bind after the failure", port, proxy.port());
+        } finally {
+            proxy.stop();
+        }
+    }
+
+    @Test
+    public void testStopFromEventLoopDoesNotBlock() throws Exception {
+        WslLocal proxy = new WslLocal().config(new WslLocal.Configuration(0)).start();
+        Socket client = new Socket();
+        try {
+            client.connect(new InetSocketAddress("127.0.0.1", proxy.port()));
+            DataOutputStream output = new DataOutputStream(client.getOutputStream());
+            output.write(new byte[] { 0x05, 0x01, 0x00 });
+            output.flush();
+
+            // Accepted connections run on the worker group, stop from that event loop
+            long accepted = System.currentTimeMillis() + 5000;
+            while (proxy.childChannels().isEmpty() && System.currentTimeMillis() < accepted) {
+                Thread.sleep(20);
+            }
+            assertFalse("Accepted connection should be tracked", proxy.childChannels().isEmpty());
+            Channel child = proxy.childChannels().iterator().next();
+            java.util.concurrent.Future<?> stopped = child.eventLoop().submit(proxy::stop);
+            stopped.get(5, TimeUnit.SECONDS);
+
+            long deadline = System.currentTimeMillis() + 5000;
+            while (!proxy.childChannels().isEmpty() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50);
+            }
+            assertTrue("Accepted connections should be closed", proxy.childChannels().isEmpty());
+        } finally {
+            client.close();
+        }
     }
 }

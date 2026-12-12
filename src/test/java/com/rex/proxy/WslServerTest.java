@@ -29,6 +29,7 @@ import javax.net.ssl.X509TrustManager;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.URL;
 import java.net.URLConnection;
 import java.nio.ByteBuffer;
@@ -810,5 +811,27 @@ public class WslServerTest {
         String text = conf.toString();
         assertFalse("sslKeyPassword must not be logged", text.contains("secret-password"));
         assertFalse("proxyUid must not be logged", text.contains("secret-uid"));
+    }
+
+    @Test
+    public void testStartFailureReleasesResourcesAndRestarts() throws Exception {
+        // Bind the same address as the server, SO_REUSEADDR allows different addresses on one port
+        ServerSocket occupied = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
+        int port = occupied.getLocalPort();
+        WslServer server = new WslServer().config(new WslServer.Configuration("127.0.0.1", port));
+        try {
+            server.start();
+            fail("Start on an occupied port should fail");
+        } catch (RuntimeException ex) {
+            // Expected, the failed start must not keep the instance unusable
+        }
+
+        occupied.close();
+        server.start();
+        try {
+            assertEquals("The same instance should bind after the failure", port, server.port());
+        } finally {
+            server.stop();
+        }
     }
 }

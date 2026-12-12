@@ -18,7 +18,7 @@ public class BridgeChannelInitializer extends ChannelInitializer<SocketChannel> 
     private static final Logger sLogger = LoggerFactory.getLogger(BridgeChannelInitializer.class);
 
     private final WslLocal.Configuration mConfig;
-    private final ChannelHandlerContext mContext; // Accepted socks client
+    private final ChannelHandlerContext mContext; // Accepted local client channel
 
     public BridgeChannelInitializer(final WslLocal.Configuration config, final ChannelHandlerContext ctx) {
         sLogger.trace("<init>");
@@ -51,7 +51,7 @@ public class BridgeChannelInitializer extends ChannelInitializer<SocketChannel> 
         ch.closeFuture().addListener(new ChannelFutureListener() {
             @Override
             public void operationComplete(ChannelFuture future) throws Exception {
-                sLogger.debug("Socks peer closed {}", future.channel());
+                sLogger.debug("Local peer closed {}", future.channel());
                 sLogger.debug("Socks force close {}", mContext.channel());
                 if (mContext.channel().isActive()) {
                     mContext.channel().writeAndFlush(Unpooled.EMPTY_BUFFER)

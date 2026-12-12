@@ -442,7 +442,7 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 ### Requirement: 数据面转发
 
-隧道内的目标流量 SHALL 以 WebSocket 二进制帧承载，单帧负载上限 65535 字节，超出部分 SHALL 拆分。WebSocket 连接关闭时，服务端 SHALL 关闭当前目标连接并移除转发状态。同一 WebSocket 被复用于新目标前，服务端 SHALL 关闭上一个目标连接并停止其数据写入。目标正常关闭时，服务端 SHALL 通过 `closed` 事件通知客户端。当客户端与服务端均支持本规范时，旧隧道的残留数据 MUST NOT 进入新隧道。
+隧道内的目标流量 SHALL 以 WebSocket 二进制帧承载，单帧负载上限 65535 字节，超出部分 SHALL 拆分。WebSocket 连接关闭时，服务端 SHALL 关闭当前目标连接并移除转发状态。同一 WebSocket 被复用于新目标前，服务端 SHALL 关闭上一个目标连接并停止其数据写入。目标正常关闭时，服务端 SHALL 通过 `closed` 事件通知客户端。当客户端与服务端均支持本规范时，旧隧道的残留数据 MUST NOT 进入新隧道。服务端 SHALL NOT 在 `success` 写入之前向客户端发送该目标的数据。
 
 #### Scenario: 大块数据拆分
 
@@ -465,6 +465,12 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 - **WHEN** 一条已被复用的 WebSocket 连接收到新的 `connect` 请求
 - **THEN** 服务端先关闭并清理上一个目标连接及其转发 handler
 - **AND** 在旧目标转发 handler 移除完成之前，服务端 SHALL NOT 为新连接挂载数据 handler 或回复 `success`
+
+#### Scenario: 目标先于 success 发送数据
+
+- **WHEN** 目标连接建立后立即发送数据（例如服务端先发 banner 的协议），此时 `success` 尚未写入 WebSocket
+- **THEN** 该数据 SHALL NOT 在 `success` 之前以二进制帧发送到客户端
+- **AND** 客户端在收到 `success` 后 SHALL 按序收到该数据，不得静默丢弃
 
 #### Scenario: 复用期间旧隧道串流
 
@@ -608,7 +614,7 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 ### Requirement: 运行生命周期
 
-本地端与服务端 SHALL 支持显式启动与停止。停止时 SHALL 关闭监听 channel、已接入的 child channel 以及各自拥有的 EventLoopGroup；重复停止 SHALL 幂等；停止后 SHALL 允许重新启动。
+本地端与服务端 SHALL 支持显式启动与停止。停止时 SHALL 关闭监听 channel、已接入的 child channel 以及各自拥有的 EventLoopGroup；重复停止 SHALL 幂等；停止后 SHALL 允许重新启动。启动失败时 SHALL 释放本次已创建的资源，不遗留非 daemon 线程。`stop` SHALL 可从任意线程调用，包括从自身 EventLoop 内调用；调用线程位于该实例相关 EventLoop 内时，`stop` SHALL NOT 阻塞该 EventLoop，关闭动作 SHALL 异步完成；调用线程不在相关 EventLoop 内时，`stop` 返回时 SHALL 已完成关闭。
 
 #### Scenario: 停止释放活动连接
 
@@ -625,3 +631,83 @@ WSL Socks 是一个基于 Netty 的隧道代理：本地端（`wsl-local`）以 
 
 - **WHEN** 停止后再次调用 `start`
 - **THEN** 重新绑定监听地址并接受新连接
+
+#### Scenario: 启动失败释放资源
+
+- **WHEN** `start` 在绑定监听地址、初始化 SSL 或初始化连接池时失败
+- **THEN** 本次已创建的监听 channel、连接池与 EventLoopGroup 被释放，不残留非 daemon 线程
+- **AND** 进程不得停留在"未监听且未退出"的状态
+- **AND** 对同一实例再次调用 `stop` 不抛异常
+
+#### Scenario: 启动失败后重新启动
+
+- **WHEN** 一次 `start` 失败后，配置或环境问题被修复，再次对同一实例调用 `start`
+- **THEN** 实例成功绑定监听地址并接受新连接
+
+#### Scenario: 从事件循环内调用 stop
+
+- **WHEN** 在某条已接入连接的事件循环任务中调用 `stop`
+- **THEN** 该调用 SHALL NOT 阻塞等待其它连接或 EventLoopGroup 关闭
+- **AND** 关闭动作 SHALL 之后异步完成，不残留非 daemon 线程
+
+#### Scenario: 从普通线程调用 stop
+
+- **WHEN** 在非事件循环线程调用 `stop`
+- **THEN** 返回时监听 channel 与已接入连接已关闭，EventLoopGroup 已优雅关闭
+- **AND** 返回后同一监听地址可立即重新绑定
+
+### Requirement: 控制消息字段校验
+
+服务端 SHALL 在控制消息进入业务处理前校验该消息的必需字段。`connect` 的 `address` 为空、缺少 `port`、或 `port` 不在 `1..65535` 时，服务端 SHALL 回复 `{"type":"response","action":"failure"}` 并保持 WebSocket 连接与授权状态可用，SHALL NOT 以异常方式关闭连接。其它控制消息的额外或缺失字段保持当前宽松处理。
+
+#### Scenario: connect 缺少 port
+
+- **WHEN** 服务端收到 `{"type":"request","action":"connect","address":"example.com"}`
+- **THEN** 服务端回复 `failure`
+- **AND** 连接保持可用，随后的合法 `connect` 可以正常建链
+
+#### Scenario: connect 的 address 为空
+
+- **WHEN** 服务端收到 `address` 为空字符串或空值的 `connect`
+- **THEN** 服务端回复 `failure`
+- **AND** 不发起任何目标连接
+
+#### Scenario: connect 的 port 越界
+
+- **WHEN** 服务端收到 `port` 为 `0` 或 `65536` 的 `connect`
+- **THEN** 服务端回复 `failure`
+- **AND** 不发起任何目标连接
+
+### Requirement: 入站错误响应可界定
+
+本地 HTTP 入站与 WebSocket 入站的错误响应 SHALL 携带 `Content-Length: 0`（或等价的显式无 body 语义），使对端无需依赖连接关闭即可确定响应结束。
+
+#### Scenario: HTTP 入站错误响应
+
+- **WHEN** 本地 HTTP 入站返回 405、400 或 407
+- **THEN** 响应头包含 `Content-Length: 0`
+
+#### Scenario: WebSocket 入站错误响应
+
+- **WHEN** WebSocket 入站因路径不匹配或缺少子协议返回 404、400
+- **THEN** 响应头包含 `Content-Length: 0`
+
+### Requirement: 命令行参数解析
+
+进程 SHALL 按固定规则解析命令行参数：`-c|--config` 后跟配置文件路径，`-h|--help` 输出帮助。`-c` 缺少取值、出现未知选项、或参数无法解析时，进程 SHALL 输出警告与帮助信息，不启动任何监听，且 SHALL NOT 抛出未捕获异常。
+
+#### Scenario: -c 缺少取值
+
+- **WHEN** 命令行以 `-c` 结尾且没有后续参数
+- **THEN** 输出警告与帮助信息，进程不启动监听
+- **AND** 不抛出未捕获异常
+
+#### Scenario: 未知选项
+
+- **WHEN** 命令行包含无法识别的选项
+- **THEN** 输出帮助信息，不启动监听
+
+#### Scenario: 帮助选项
+
+- **WHEN** 命令行包含 `-h` 或 `--help`
+- **THEN** 输出帮助信息后返回，不启动监听

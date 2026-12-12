@@ -3,7 +3,6 @@ package com.rex.proxy.socks.v5;
 import com.rex.proxy.WslLocal;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
-import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.socksx.v5.*;
@@ -14,7 +13,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.NoSuchElementException;
 
-@ChannelHandler.Sharable
 public final class Socks5PasswordAuthRequestHandler extends SimpleChannelInboundHandler<Socks5PasswordAuthRequest> {
 
     private static final Logger sLogger = LoggerFactory.getLogger(Socks5PasswordAuthRequestHandler.class);

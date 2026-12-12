@@ -3,7 +3,6 @@ package com.rex.proxy.socks.v5;
 import com.rex.proxy.WslLocal;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
-import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.socksx.v5.*;
@@ -12,7 +11,6 @@ import org.slf4j.LoggerFactory;
 
 import java.util.NoSuchElementException;
 
-@ChannelHandler.Sharable
 public final class Socks5InitialRequestHandler extends SimpleChannelInboundHandler<Socks5InitialRequest> {
 
     private static final Logger sLogger = LoggerFactory.getLogger(Socks5InitialRequestHandler.class);

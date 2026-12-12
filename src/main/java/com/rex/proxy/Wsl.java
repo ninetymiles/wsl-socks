@@ -125,16 +125,10 @@ public class Wsl {
             configFile = System.getenv(ENV_CONFIG);
         }
 
-        int idx = 0;
-        while (idx < args.length) {
-            String key = args[idx++];
-            if ("-c".equals(key) || "--config".equals(key)) {
-                configFile = args[idx++];
-            }
-            if ("-h".equals(key) || "--help".equals(key)) {
-                printHelp();
-                return;
-            }
+        configFile = parseConfigFile(args, configFile);
+        if (configFile == null) {
+            printHelp();
+            return;
         }
 
         try {
@@ -155,6 +149,31 @@ public class Wsl {
             sLogger.debug("Failed to load config file {}", configFile, ex);
             printHelp();
         }
+    }
+
+    /**
+     * Parse the command line into the config file path.
+     *
+     * @return the config file path, or null when the process must print help instead of starting
+     */
+    static String parseConfigFile(String[] args, String defaultConfigFile) {
+        String configFile = defaultConfigFile;
+        for (int idx = 0; idx < args.length; idx++) {
+            String key = args[idx];
+            if ("-c".equals(key) || "--config".equals(key)) {
+                if (idx + 1 >= args.length) {
+                    sLogger.warn("Missing value for {}", key);
+                    return null;
+                }
+                configFile = args[++idx];
+            } else if ("-h".equals(key) || "--help".equals(key)) {
+                return null;
+            } else {
+                sLogger.warn("Unknown option {}", key);
+                return null;
+            }
+        }
+        return configFile;
     }
 
     private static void printHelp() {

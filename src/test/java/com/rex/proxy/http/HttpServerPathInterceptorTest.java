@@ -155,6 +155,7 @@ public class HttpServerPathInterceptorTest {
             assertEquals(0, request.refCnt());
             FullHttpResponse response = channel.readOutbound();
             assertEquals(407, response.status().code());
+            assertEquals("0", response.headers().get(HttpHeaderNames.CONTENT_LENGTH));
 
             // A rejected request must not open a target connection
             verify(listener, after(500).never()).onOpen(any());
@@ -394,6 +395,7 @@ public class HttpServerPathInterceptorTest {
 
             FullHttpResponse response = channel.readOutbound();
             assertEquals(405, response.status().code());
+            assertEquals("0", response.headers().get(HttpHeaderNames.CONTENT_LENGTH));
         } finally {
             channel.close();
         }
@@ -418,6 +420,7 @@ public class HttpServerPathInterceptorTest {
                 FullHttpResponse response = channel.readOutbound();
                 assertNotNull("No response for " + uri, response);
                 assertEquals(uri, 400, response.status().code());
+                assertEquals(uri, "0", response.headers().get(HttpHeaderNames.CONTENT_LENGTH));
             } finally {
                 channel.close();
             }

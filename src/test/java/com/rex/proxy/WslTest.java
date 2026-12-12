@@ -12,6 +12,7 @@ import java.time.Duration;
 import java.util.Properties;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
@@ -60,5 +61,15 @@ public class WslTest {
 
         local.stop();
         webServer.close();
+    }
+
+    @Test
+    public void testParseConfigFileRejectsInvalidOptions() {
+        assertNull("Missing value must print help", Wsl.parseConfigFile(new String[] { "-c" }, null));
+        assertNull("Unknown option must print help", Wsl.parseConfigFile(new String[] { "-x" }, null));
+        assertNull("Help option must print help", Wsl.parseConfigFile(new String[] { "-h" }, null));
+
+        assertEquals("config.properties", Wsl.parseConfigFile(new String[] { "-c", "config.properties" }, null));
+        assertEquals("default.properties", Wsl.parseConfigFile(new String[0], "default.properties"));
     }
 }

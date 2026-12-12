@@ -27,6 +27,7 @@ public final class RecordingWebSocketClient extends WebSocketListener {
     private final BlockingQueue<ControlMessage> mResponses = new LinkedBlockingQueue<>();
     private final BlockingQueue<ControlMessage> mEvents = new LinkedBlockingQueue<>();
     private final BlockingQueue<ByteString> mBinaries = new LinkedBlockingQueue<>();
+    private final BlockingQueue<Object> mFrames = new LinkedBlockingQueue<>();
     private final CountDownLatch mOpen = new CountDownLatch(1);
     private final CountDownLatch mClosed = new CountDownLatch(1);
     private volatile WebSocket mWebSocket;
@@ -45,14 +46,17 @@ public final class RecordingWebSocketClient extends WebSocketListener {
         }
         if ("response".equals(msg.type)) {
             mResponses.add(msg);
+            mFrames.add(msg);
         } else if ("event".equals(msg.type)) {
             mEvents.add(msg);
+            mFrames.add(msg);
         }
     }
 
     @Override
     public void onMessage(@NotNull WebSocket webSocket, @NotNull ByteString bytes) {
         mBinaries.add(bytes);
+        mFrames.add(bytes);
     }
 
     @Override
@@ -111,6 +115,15 @@ public final class RecordingWebSocketClient extends WebSocketListener {
         ByteString bytes = mBinaries.poll(5, TimeUnit.SECONDS);
         assertNotNull("Should receive binary data", bytes);
         return bytes;
+    }
+
+    /**
+     * Next control response, event or binary frame in arrival order, hello frames excluded
+     */
+    public Object awaitFrame() throws InterruptedException {
+        Object frame = mFrames.poll(5, TimeUnit.SECONDS);
+        assertNotNull("Should receive a frame", frame);
+        return frame;
     }
 
     public ControlMessage pollResponse(long millis) throws InterruptedException {

@@ -1,6 +1,5 @@
 package com.rex.proxy.websocket;
 
-import com.rex.proxy.WslLocal;
 import com.rex.proxy.websocket.control.WsProxyControlCodec;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
@@ -19,6 +18,7 @@ import io.netty.util.concurrent.Promise;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.URI;
 import java.nio.channels.ClosedChannelException;
 import javax.net.ssl.SSLException;
 
@@ -35,12 +35,16 @@ public class PooledWsClientInitializer extends ChannelInitializer<SocketChannel>
     // Completed once the WebSocket handshake finished, the pool waits it before handing out a channel
     static final AttributeKey<Promise<Channel>> ATTR_READY = AttributeKey.valueOf("ws.ready");
 
-    private final WslLocal.Configuration mConfig;
+    private final URI mProxyUri;
+    private final String mProxyUid;
+    private final Boolean mProxyCertVerify;
     private SslContext mSslContext;
 
-    public PooledWsClientInitializer(WslLocal.Configuration config) {
+    public PooledWsClientInitializer(URI proxyUri, String proxyUid, Boolean proxyCertVerify) {
         sLogger.trace("<init>");
-        mConfig = config;
+        mProxyUri = proxyUri;
+        mProxyUid = proxyUid;
+        mProxyCertVerify = proxyCertVerify;
 
         try {
             mSslContext = buildSslContext();
@@ -54,27 +58,27 @@ public class PooledWsClientInitializer extends ChannelInitializer<SocketChannel>
      * Build the client SSL context, null for a plain ws scheme.
      * Visible for tests and validated eagerly when the pool is initialized.
      */
-    static SslContext createSslContext(WslLocal.Configuration config) throws SSLException {
-        if (!"wss".equalsIgnoreCase(config.proxyUri.getScheme())) {
+    static SslContext createSslContext(URI proxyUri, Boolean proxyCertVerify) throws SSLException {
+        if (!"wss".equalsIgnoreCase(proxyUri.getScheme())) {
             return null;
         }
         SslContextBuilder builder = SslContextBuilder.forClient();
         // An omitted value defaults to verifying the server certificate
-        if (Boolean.FALSE.equals(config.proxyCertVerify)) {
+        if (Boolean.FALSE.equals(proxyCertVerify)) {
             builder.trustManager(InsecureTrustManagerFactory.INSTANCE);
         }
         return builder.build();
     }
 
     SslContext buildSslContext() throws SSLException {
-        return createSslContext(mConfig);
+        return createSslContext(mProxyUri, mProxyCertVerify);
     }
 
     @Override // ChannelInitializer
     protected void initChannel(SocketChannel ch) throws Exception {
         sLogger.trace("Initialize pooled WebSocket channel: {}", ch);
 
-        if (mSslContext == null && "wss".equalsIgnoreCase(mConfig.proxyUri.getScheme())) {
+        if (mSslContext == null && "wss".equalsIgnoreCase(mProxyUri.getScheme())) {
             throw new SSLException("SSL context unavailable for wss");
         }
 
@@ -88,13 +92,13 @@ public class PooledWsClientInitializer extends ChannelInitializer<SocketChannel>
 
         if (mSslContext != null) {
             // TLS-SNI: https://www.cloudflare.com/learning/ssl/what-is-sni/
-            ch.pipeline().addLast(mSslContext.newHandler(ch.alloc(), mConfig.proxyUri.getHost(), mConfig.proxyUri.getPort()));
+            ch.pipeline().addLast(mSslContext.newHandler(ch.alloc(), mProxyUri.getHost(), mProxyUri.getPort()));
         }
 
         ch.pipeline()
                 .addLast(new HttpClientCodec())
                 .addLast(new HttpObjectAggregator(WsProxyProtocol.MAX_HTTP_CONTENT_LENGTH))
-                .addLast(new WebSocketClientProtocolHandler(mConfig.proxyUri, WebSocketVersion.V13,
+                .addLast(new WebSocketClientProtocolHandler(mProxyUri, WebSocketVersion.V13,
                         WsProxyProtocol.SUB_PROTOCOL, false, null, WsProxyProtocol.MAX_FRAME_PAYLOAD))
                 .addLast(new HandshakeCompleteHandler());
 
@@ -119,7 +123,7 @@ public class PooledWsClientInitializer extends ChannelInitializer<SocketChannel>
                 // Authorization decides when the connection becomes ready, the codec must be in place
                 // before it so a hello sent right after the handshake cannot be lost
                 if (ready != null && ctx.pipeline().get(WsChannelAuthenticator.class) == null) {
-                    ctx.pipeline().addLast(new WsChannelAuthenticator(ready, mConfig.proxyUid));
+                    ctx.pipeline().addLast(new WsChannelAuthenticator(ready, mProxyUid));
                 }
                 sLogger.info("Pooled WebSocket handshake completed, codec added: {}", ctx.channel());
                 ctx.pipeline().remove(this);

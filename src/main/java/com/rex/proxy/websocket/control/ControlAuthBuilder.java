@@ -22,12 +22,12 @@ public class ControlAuthBuilder {
 
     private static final Logger sLogger = LoggerFactory.getLogger(ControlAuthBuilder.class);
 
-    public String mAlgorithm = "HmacSHA256";
-    public String mSecret;
-    public byte[] mNonce;
+    private String mAlgorithm = "HmacSHA256";
+    private String mSecret;
+    private byte[] mNonce;
 
-    public String mAddress;
-    public Integer mPort;
+    private String mAddress;
+    private Integer mPort;
 
     public ControlAuthBuilder setAlgorithm(String algorithm) {
         mAlgorithm = algorithm;
@@ -36,11 +36,6 @@ public class ControlAuthBuilder {
 
     public ControlAuthBuilder setSecret(String secret) {
         mSecret = secret;
-        return this;
-    }
-
-    public ControlAuthBuilder setNonce(String nonce64) {
-        mNonce = Base64.getDecoder().decode(nonce64);
         return this;
     }
 

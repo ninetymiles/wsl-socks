@@ -18,6 +18,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -42,9 +43,14 @@ public class WebSocketChannelPoolManager {
     // Singleton instance
     private static volatile WebSocketChannelPoolManager sInstance;
 
-    private WslLocal.Configuration mConfig;
-    private FixedChannelPool mPool;
-    private int mIdleSeconds;
+    // Snapshot of the values the pool needs, the mutable configuration is not shared
+    private volatile URI mProxyUri;
+    private volatile String mProxyUid;
+    private volatile Boolean mProxyCertVerify;
+    private volatile int mMaxConnections;
+    private volatile int mIdleSeconds;
+
+    private volatile FixedChannelPool mPool;
 
     private WebSocketChannelPoolManager() {
         sLogger.trace("<init>");
@@ -70,23 +76,27 @@ public class WebSocketChannelPoolManager {
     public synchronized void init(WslLocal.Configuration config, EventLoopGroup group) {
         shutdown();
 
-        mConfig = config;
+        mProxyUri = config.proxyUri;
+        mProxyUid = config.proxyUid;
+        mProxyCertVerify = config.proxyCertVerify;
+        mMaxConnections = config.poolMaxConnections;
         mIdleSeconds = config.poolIdleSeconds;
 
         // Validate the SSL context once here so a broken wss setup fails at start
         // instead of repeatedly when each pooled channel is created.
-        if (config.proxyUri != null && "wss".equalsIgnoreCase(config.proxyUri.getScheme())) {
+        if (mProxyUri != null && "wss".equalsIgnoreCase(mProxyUri.getScheme())) {
             try {
-                PooledWsClientInitializer.createSslContext(config);
+                PooledWsClientInitializer.createSslContext(mProxyUri, mProxyCertVerify);
             } catch (SSLException ex) {
                 throw new IllegalStateException("Failed to init ssl", ex);
             }
         }
 
-        String wsHost = config.proxyUri.getHost();
-        int wsPort = config.proxyUri.getPort();
+        final URI proxyUri = mProxyUri;
+        String wsHost = proxyUri.getHost();
+        int wsPort = proxyUri.getPort();
         if (wsPort == -1) {
-            if ("wss".equalsIgnoreCase(config.proxyUri.getScheme())) {
+            if ("wss".equalsIgnoreCase(proxyUri.getScheme())) {
                 wsPort = 443;
             } else {
                 wsPort = 80;
@@ -105,11 +115,12 @@ public class WebSocketChannelPoolManager {
             @Override
             public void channelCreated(Channel ch) throws Exception {
                 sLogger.debug("Create new WebSocket channel {}", ch);
-                new PooledWsClientInitializer(mConfig).initChannel((io.netty.channel.socket.SocketChannel) ch);
+                new PooledWsClientInitializer(mProxyUri, mProxyUid, mProxyCertVerify).initChannel((io.netty.channel.socket.SocketChannel) ch);
 
                 // FixedChannelPool only returns a permit on release(), so a channel closed by any
                 // handler while acquired must be released to avoid leaking a permit forever.
-                // SimpleChannelPool clears the pool key atomically, so a second release is a no-op.
+                // A second release closes the channel instead of returning it, which is safe
+                // because the first release already returned the permit.
                 ch.closeFuture().addListener(future -> {
                     final FixedChannelPool pool = mPool;
                     if (pool != null) {
@@ -150,8 +161,8 @@ public class WebSocketChannelPoolManager {
 
         mPool = new FixedChannelPool(bootstrap, poolHandler, healthChecker,
                 AcquireTimeoutAction.FAIL, POOL_ACQUIRE_TIMEOUT_MILLIS,
-                mConfig.poolMaxConnections, POOL_MAX_PENDING_ACQUIRES);
-        sLogger.info("WebSocket pool created, maxConnections={}", mConfig.poolMaxConnections);
+                mMaxConnections, POOL_MAX_PENDING_ACQUIRES);
+        sLogger.info("WebSocket pool created, maxConnections={}", mMaxConnections);
     }
 
     /**

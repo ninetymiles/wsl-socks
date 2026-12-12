@@ -25,7 +25,6 @@ import java.util.concurrent.atomic.AtomicInteger;
  * Supports both new authorization protocol (authenticate once per connection)
  * and legacy per-request authentication for backward compatibility.
  */
-@ChannelHandler.Sharable
 public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMessage> {
 
     private static final Logger sLogger = LoggerFactory.getLogger(WsProxyControlHandler.class);
@@ -45,6 +44,9 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
 
     // Close an orphan target connection that received no traffic for a long time
     private static final int TARGET_IDLE_SECONDS = WsProxyProtocol.TARGET_IDLE_SECONDS;
+
+    private static final int MIN_PORT = 1;
+    private static final int MAX_PORT = 65535;
 
     // Shared strong nonce generator, one instance is enough for every connection
     private static final SecureRandom sSecureRandom = new SecureRandom();
@@ -85,6 +87,18 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
     }
 
     private void handleConnect(ChannelHandlerContext ctx, ControlMessage msg) {
+        // Validate before use, a missing field must not become an exception that kills
+        // the pooled connection and every other tunnel on it
+        if (msg.address == null || msg.address.trim().isEmpty() || msg.port == null
+                || msg.port < MIN_PORT || msg.port > MAX_PORT) {
+            sLogger.warn("Invalid connect {}:{} from {}", msg.address, msg.port, ctx.channel().remoteAddress());
+            ControlMessage resp = new ControlMessage();
+            resp.type = "response";
+            resp.action = "failure";
+            ctx.writeAndFlush(resp);
+            return;
+        }
+
         // Check if authentication is required
         if (mConfig.proxyUid != null) {
             Boolean authorized = ctx.channel().attr(ATTR_AUTHORIZED).get();
@@ -138,9 +152,9 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                                 targetCtx.close();
                             }
                         });
-                        ch.pipeline().addLast(new WsProxyRawToWs(ctx.channel()));
-                        // Resume the WebSocket when the target becomes writable again
-                        ch.pipeline().addLast(new WritabilityRelayHandler(ctx.channel()));
+                        // Tunnel handlers are attached only after the success response is
+                        // written, the target must never send data the client cannot receive
+                        ch.config().setAutoRead(false);
 
                         ch.closeFuture().addListener(new ChannelFutureListener() {
                             @Override
@@ -174,20 +188,65 @@ public class WsProxyControlHandler extends SimpleChannelInboundHandler<ControlMe
                                 }
 
                                 ctx.channel().attr(ATTR_TARGET).set(target);
-                                ctx.pipeline().addLast(new WsProxyWsToRaw(target));
-                                // Resume the target when the WebSocket becomes writable again
-                                ctx.pipeline().addLast(new WritabilityRelayHandler(target));
 
                                 ControlMessage resp = new ControlMessage();
                                 resp.type = "response";
                                 resp.action = "success";
                                 resp.generation = gen;
-                                ctx.writeAndFlush(resp);
+                                ctx.writeAndFlush(resp).addListener((ChannelFuture written) -> {
+                                    if (!written.isSuccess()) {
+                                        target.close();
+                                        return;
+                                    }
+                                    attachTunnel(ctx, target, gen);
+                                });
                                 sLogger.debug("proxy connect {}:{} success, remote={}", msg.address, msg.port, target.remoteAddress());
                             }
                         }));
                     }
                 });
+    }
+
+    /**
+     * Attach the tunnel handlers in both directions once the success response is written.
+     *
+     * <p>The target side is attached on the target event loop and re-checks the tunnel identity,
+     * so a tunnel replaced in between never keeps a half attached pipeline. The WebSocket side
+     * relay is added last because its {@code handlerAdded} would otherwise be the first to open
+     * target reads, before the target to WebSocket forwarder exists.</p>
+     */
+    private void attachTunnel(final ChannelHandlerContext ctx, final Channel target, final int gen) {
+        if (generation(ctx).get() != gen || ctx.channel().attr(ATTR_TARGET).get() != target
+                || !ctx.channel().isActive() || !target.isActive()) {
+            target.close();
+            return;
+        }
+        // The client sends tunnel data only after it received success, so attaching the
+        // WebSocket to target forwarder here cannot drop payload
+        ctx.pipeline().addLast(new WsProxyWsToRaw(target));
+
+        target.eventLoop().execute(() -> {
+            if (generation(ctx).get() != gen || ctx.channel().attr(ATTR_TARGET).get() != target
+                    || !ctx.channel().isActive() || !target.isActive()) {
+                target.close();
+                return;
+            }
+
+            target.pipeline().addLast(new WsProxyRawToWs(ctx.channel()));
+            // Resume the WebSocket when the target becomes writable again
+            target.pipeline().addLast(new WritabilityRelayHandler(ctx.channel()));
+            // Start reading only now, the client already got the success response
+            target.config().setAutoRead(true);
+
+            // Added after target reads are open, its handlerAdded resumes them on its own
+            ctx.channel().eventLoop().execute(() -> {
+                if (generation(ctx).get() != gen || ctx.channel().attr(ATTR_TARGET).get() != target
+                        || !ctx.channel().isActive()) {
+                    return;
+                }
+                ctx.pipeline().addLast(new WritabilityRelayHandler(target));
+            });
+        });
     }
 
     /**

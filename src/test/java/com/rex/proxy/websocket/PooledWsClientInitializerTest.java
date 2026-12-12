@@ -21,7 +21,7 @@ public class PooledWsClientInitializerTest {
         assertNull(config.proxyCertVerify);
 
         // Must not NPE, the missing value defaults to verifying the server certificate
-        new PooledWsClientInitializer(config);
+        new PooledWsClientInitializer(config.proxyUri, config.proxyUid, config.proxyCertVerify);
     }
 
     @Test
@@ -31,7 +31,8 @@ public class PooledWsClientInitializerTest {
 
         // A failed SSL context must fail the initializer instead of leaving mSslContext null,
         // which would silently configure a plaintext pipeline for a wss target.
-        assertThrows(IllegalStateException.class, () -> new PooledWsClientInitializer(config) {
+        assertThrows(IllegalStateException.class,
+                () -> new PooledWsClientInitializer(config.proxyUri, config.proxyUid, config.proxyCertVerify) {
             @Override
             SslContext buildSslContext() throws SSLException {
                 throw new SSLException("broken ssl");

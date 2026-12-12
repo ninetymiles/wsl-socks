@@ -56,9 +56,9 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
     protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest request) throws Exception {
         sLogger.trace("method:<{}> uri:<{}>", request.method(), request.uri());
 
-        if (request.method() != HttpMethod.CONNECT) {
+        if (!HttpMethod.CONNECT.equals(request.method())) {
             sLogger.warn("Method-not-allowed <{}> from {}", request.method(),  ctx.channel().remoteAddress());
-            ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.METHOD_NOT_ALLOWED))
+            ctx.writeAndFlush(errorResponse(request.protocolVersion(), HttpResponseStatus.METHOD_NOT_ALLOWED))
                     .addListener(ChannelFutureListener.CLOSE);
             return;
         }
@@ -72,7 +72,7 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
         }
         if (addr == null || port < MIN_PORT || port > MAX_PORT) {
             sLogger.warn("Bad-request <{}> from {}", request.uri(), ctx.channel().remoteAddress());
-            ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.BAD_REQUEST))
+            ctx.writeAndFlush(errorResponse(request.protocolVersion(), HttpResponseStatus.BAD_REQUEST))
                     .addListener(ChannelFutureListener.CLOSE);
             return;
         }
@@ -102,7 +102,7 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
                         completeTunnel(ctx, protocolVersion);
                         break;
                     case REMOTE_FAILED:
-                        ctx.writeAndFlush(new DefaultFullHttpResponse(protocolVersion, HttpResponseStatus.NOT_ACCEPTABLE))
+                        ctx.writeAndFlush(errorResponse(protocolVersion, HttpResponseStatus.NOT_ACCEPTABLE))
                                 .addListener(ChannelFutureListener.CLOSE);
                         break;
                     default:
@@ -140,7 +140,7 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
                                 } else {
                                     sLogger.warn("Connect failed {} - {}", address, future.cause() == null ? "null" : future.cause().getClass().getSimpleName());
                                     sLogger.debug("Connect failed {}", address, future.cause());
-                                    ctx.writeAndFlush(new DefaultFullHttpResponse(protocolVersion, HttpResponseStatus.NOT_ACCEPTABLE))
+                                    ctx.writeAndFlush(errorResponse(protocolVersion, HttpResponseStatus.NOT_ACCEPTABLE))
                                             .addListener(ChannelFutureListener.CLOSE);
                                 }
                             }
@@ -148,7 +148,7 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
             }
         } catch (Exception ex) {
             sLogger.warn("Not-acceptable <{}:{}> from {} - {}", addr, port, ctx.channel().remoteAddress(), ex.getMessage());
-            ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.NOT_ACCEPTABLE))
+            ctx.writeAndFlush(errorResponse(request.protocolVersion(), HttpResponseStatus.NOT_ACCEPTABLE))
                     .addListener(ChannelFutureListener.CLOSE);
         }
     }
@@ -238,9 +238,19 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
     }
 
     private void writeAuthenticationRequired(ChannelHandlerContext ctx, HttpVersion version) {
-        FullHttpResponse response = new DefaultFullHttpResponse(version, HttpResponseStatus.PROXY_AUTHENTICATION_REQUIRED);
+        FullHttpResponse response = errorResponse(version, HttpResponseStatus.PROXY_AUTHENTICATION_REQUIRED);
         response.headers().set(HttpHeaderNames.PROXY_AUTHENTICATE, AUTH_SCHEME + " realm=\"" + AUTH_REALM + "\"");
         ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
+    }
+
+    /**
+     * Error responses carry no body, the length is still explicit so the peer does not
+     * have to wait for the connection close to know the response ended.
+     */
+    private static DefaultFullHttpResponse errorResponse(HttpVersion version, HttpResponseStatus status) {
+        DefaultFullHttpResponse response = new DefaultFullHttpResponse(version, status);
+        HttpUtil.setContentLength(response, 0);
+        return response;
     }
 
     private static void removeIfPresent(ChannelHandlerContext ctx, Class<? extends ChannelHandler> type) {

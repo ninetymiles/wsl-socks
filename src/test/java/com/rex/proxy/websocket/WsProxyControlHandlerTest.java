@@ -15,6 +15,8 @@ import io.netty.channel.Channel;
 
 import java.io.IOException;
 import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
@@ -235,6 +237,82 @@ public class WsProxyControlHandlerTest {
         }
     }
 
+    @Test
+    public void testInvalidConnectKeepsWebSocketReusable() throws Exception {
+        ChildTracker tracker = new ChildTracker();
+        EchoServer echoServer = new EchoServer().setChildListener(tracker).start();
+        RecordingWebSocketClient client = connect();
+        try {
+            ControlMessage noPort = connectMessage("127.0.0.1", 0);
+            noPort.port = null;
+            client.send(noPort);
+            assertEquals("failure", client.awaitResponse().action);
+
+            client.send(connectMessage("", echoServer.port()));
+            assertEquals("failure", client.awaitResponse().action);
+
+            client.send(connectMessage("127.0.0.1", 65536));
+            assertEquals("failure", client.awaitResponse().action);
+
+            assertFalse("WebSocket must stay open after invalid connects",
+                    client.awaitClosed(300, TimeUnit.MILLISECONDS));
+
+            client.send(connectMessage("127.0.0.1", echoServer.port()));
+            assertEquals("success", client.awaitResponse().action);
+            client.sendBinary(ByteString.encodeUtf8("valid"));
+            assertEquals("valid", client.awaitBinary().utf8());
+        } finally {
+            echoServer.stop();
+        }
+    }
+
+    @Test
+    public void testTargetBannerArrivesAfterSuccess() throws Exception {
+        BannerServer bannerServer = new BannerServer("banner", 0);
+        RecordingWebSocketClient client = connect();
+        try {
+            client.send(connectMessage("127.0.0.1", bannerServer.port()));
+
+            Object first = client.awaitFrame();
+            assertTrue("Success must precede target data, got " + first, first instanceof ControlMessage);
+            assertEquals("success", ((ControlMessage) first).action);
+
+            Object second = client.awaitFrame();
+            assertTrue("Target banner must not be dropped, got " + second, second instanceof ByteString);
+            assertEquals("banner", ((ByteString) second).utf8());
+        } finally {
+            bannerServer.stop();
+        }
+    }
+
+    @Test
+    public void testReplacedTargetDeliversNoData() throws Exception {
+        // The greeting is delayed so it is written after the tunnel was replaced
+        BannerServer bannerServer = new BannerServer("stale", 300);
+        ChildTracker tracker = new ChildTracker();
+        EchoServer echoServer = new EchoServer().setChildListener(tracker).start();
+        RecordingWebSocketClient client = connect();
+        try {
+            client.send(connectMessage("127.0.0.1", bannerServer.port()));
+            assertEquals("success", client.awaitResponse().action);
+
+            ControlMessage disconnect = new ControlMessage();
+            disconnect.type = "request";
+            disconnect.action = "disconnect";
+            client.send(disconnect);
+
+            client.send(connectMessage("127.0.0.1", echoServer.port()));
+            assertEquals("success", client.awaitResponse().action);
+            assertTrue(tracker.anyOpen.await(5, TimeUnit.SECONDS));
+            client.sendBinary(ByteString.encodeUtf8("fresh"));
+            assertEquals("fresh", client.awaitBinary().utf8());
+            assertNull("A replaced target must not deliver data", client.pollBinary(700));
+        } finally {
+            bannerServer.stop();
+            echoServer.stop();
+        }
+    }
+
     private int closedPort() throws IOException {
         try (ServerSocket socket = new ServerSocket(0)) {
             return socket.getLocalPort();
@@ -259,6 +337,48 @@ public class WsProxyControlHandlerTest {
                         .build(), client);
         assertTrue("WebSocket should open", client.awaitOpen(5, TimeUnit.SECONDS));
         return client;
+    }
+
+    /**
+     * A target that writes a greeting right after accept, optionally delayed,
+     * then keeps the connection open until the tunnel closes it
+     */
+    private static final class BannerServer {
+        private final ServerSocket mSocket;
+        private final Thread mThread;
+
+        BannerServer(final String banner, final long delayMillis) throws IOException {
+            mSocket = new ServerSocket(0);
+            mThread = new Thread(() -> {
+                try (Socket socket = mSocket.accept()) {
+                    if (delayMillis > 0) {
+                        Thread.sleep(delayMillis);
+                    }
+                    socket.getOutputStream().write(banner.getBytes(StandardCharsets.UTF_8));
+                    socket.getOutputStream().flush();
+                    while (socket.getInputStream().read() != -1) {
+                        // Keep the target open until the tunnel closes it
+                    }
+                } catch (Exception ignored) {
+                    // Closed by the test
+                }
+            }, "banner-server");
+            mThread.setDaemon(true);
+            mThread.start();
+        }
+
+        int port() {
+            return mSocket.getLocalPort();
+        }
+
+        void stop() {
+            try {
+                mSocket.close();
+            } catch (IOException ignored) {
+                // Already closed
+            }
+            mThread.interrupt();
+        }
     }
 
     /**

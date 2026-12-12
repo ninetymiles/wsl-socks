@@ -2,10 +2,12 @@ package com.rex.proxy;
 
 import com.rex.proxy.websocket.WsServerInitializer;
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.group.ChannelGroup;
+import io.netty.channel.group.ChannelGroupFuture;
 import io.netty.channel.group.DefaultChannelGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
@@ -44,6 +46,8 @@ public class WslServer {
     private ChannelGroup mChildGroup;
 
     private ChannelFuture mChannelFuture;
+    // Kept so the temporary files of a self signed certificate are removed on stop
+    private SelfSignedCertificate mSelfSignedCertificate;
     private final AtomicBoolean mRunning = new AtomicBoolean();
 
     public static class Configuration {
@@ -149,6 +153,7 @@ public class WslServer {
             } else {
                 try {
                     SelfSignedCertificate ssc = new SelfSignedCertificate();
+                    mSelfSignedCertificate = ssc;
                     sLogger.info("Cert s:{}", ssc.cert().getSubjectX500Principal().getName());
                     sLogger.info("     i:{}", ssc.cert().getIssuerX500Principal().getName());
                     sslContext = SslContextBuilder.forServer(ssc.key(), ssc.cert()).build();
@@ -163,17 +168,32 @@ public class WslServer {
 
         // Recreate the event loops and the child registry on every start, a stop
         // shuts the previous ones down and clears the fields.
-        ensureGroups();
-        mChildGroup = new DefaultChannelGroup("wsl-server", GlobalEventExecutor.INSTANCE);
+        try {
+            ensureGroups();
+            mChildGroup = new DefaultChannelGroup("wsl-server", GlobalEventExecutor.INSTANCE);
 
-        mChannelFuture = new ServerBootstrap()
-                .group(mBossGroup, mWorkerGroup)
-                .channel(NioServerSocketChannel.class)
-                .option(ChannelOption.SO_REUSEADDR, true)
-                .childHandler(new WsServerInitializer(mWorkerGroup, mConfig, sslContext, mChildGroup))
-                .childOption(ChannelOption.SO_KEEPALIVE, true)
-                .bind(address)
-                .syncUninterruptibly();
+            mChannelFuture = new ServerBootstrap()
+                    .group(mBossGroup, mWorkerGroup)
+                    .channel(NioServerSocketChannel.class)
+                    .option(ChannelOption.SO_REUSEADDR, true)
+                    .childHandler(new WsServerInitializer(mWorkerGroup, mConfig, sslContext, mChildGroup))
+                    .childOption(ChannelOption.SO_KEEPALIVE, true)
+                    .bind(address)
+                    .syncUninterruptibly();
+        } catch (Throwable ex) {
+            // A failed start must not leave the event loops behind, and a later start
+            // must work because releaseResources clears every field
+            sLogger.error("Failed to start", ex);
+            releaseResources();
+            if (ex instanceof RuntimeException) {
+                throw (RuntimeException) ex;
+            }
+            if (ex instanceof Error) {
+                throw (Error) ex;
+            }
+            // Netty rethrows bind failures as checked exceptions from syncUninterruptibly
+            throw new IllegalStateException("Failed to start", ex);
+        }
 
         SocketAddress sockAddr = mChannelFuture.channel().localAddress();
         if (mConfig.proxyUid == null && !isLoopback(sockAddr)) {
@@ -193,8 +213,17 @@ public class WslServer {
             sLogger.warn("not started");
             return this;
         }
+        releaseResources();
+        return this;
+    }
 
+    /**
+     * Release everything this instance owns. The fields are cleared first so a concurrent
+     * or later start neither sees nor reuses a half closed resource.
+     */
+    private void releaseResources() {
         final ChannelFuture listener = mChannelFuture;
+        final ChannelGroup childChannels = mChildGroup;
         final EventLoopGroup boss = mBossGroup;
         final EventLoopGroup worker = mWorkerGroup;
         mChannelFuture = null;
@@ -205,14 +234,39 @@ public class WslServer {
         // created for tunnels belong to the worker group and are released by its
         // shutdown below.
         if (listener != null) {
-            listener.channel().close().syncUninterruptibly();
+            closeAndAwait(listener.channel());
         }
-        if (mChildGroup != null) {
-            mChildGroup.close().awaitUninterruptibly();
+        if (childChannels != null) {
+            closeAndAwait(childChannels, worker);
         }
         shutdownGroup(boss);
         shutdownGroup(worker);
-        return this;
+
+        if (mSelfSignedCertificate != null) {
+            mSelfSignedCertificate.delete();
+            mSelfSignedCertificate = null;
+        }
+    }
+
+    /**
+     * Close a channel and wait for it, unless the caller already runs on its event loop.
+     */
+    private static void closeAndAwait(Channel channel) {
+        ChannelFuture future = channel.close();
+        if (!channel.eventLoop().inEventLoop()) {
+            future.awaitUninterruptibly();
+        }
+    }
+
+    /**
+     * Close every channel of the group and wait for it, unless the caller runs on the
+     * group event loops, where waiting would block the very loops that must run the closes.
+     */
+    private static void closeAndAwait(ChannelGroup channels, EventLoopGroup group) {
+        ChannelGroupFuture future = channels.close();
+        if (group == null || !inEventLoop(group)) {
+            future.awaitUninterruptibly();
+        }
     }
 
     private static boolean isLoopback(SocketAddress address) {

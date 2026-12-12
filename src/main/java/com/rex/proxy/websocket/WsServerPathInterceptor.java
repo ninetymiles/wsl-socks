@@ -7,6 +7,7 @@ import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -39,7 +40,7 @@ public class WsServerPathInterceptor extends SimpleChannelInboundHandler<FullHtt
 
             if (!hasProxySubProtocol(request)) {
                 sLogger.warn("Missing subprotocol {} from {}", WsProxyProtocol.SUB_PROTOCOL, ctx.channel().remoteAddress());
-                ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.BAD_REQUEST))
+                ctx.writeAndFlush(errorResponse(request.protocolVersion(), HttpResponseStatus.BAD_REQUEST))
                     .addListener(ChannelFutureListener.CLOSE);
                 return;
             }
@@ -65,8 +66,19 @@ public class WsServerPathInterceptor extends SimpleChannelInboundHandler<FullHtt
         }
 
         sLogger.warn("invalid path {} from {}", request.uri(), ctx.channel().remoteAddress());
-        ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.NOT_FOUND))
+        ctx.writeAndFlush(errorResponse(request.protocolVersion(), HttpResponseStatus.NOT_FOUND))
             .addListener(ChannelFutureListener.CLOSE);
+    }
+
+    /**
+     * Error responses carry no body, the length is still explicit so the peer does not
+     * have to wait for the connection close to know the response ended.
+     */
+    private static DefaultFullHttpResponse errorResponse(io.netty.handler.codec.http.HttpVersion version,
+            HttpResponseStatus status) {
+        DefaultFullHttpResponse response = new DefaultFullHttpResponse(version, status);
+        HttpUtil.setContentLength(response, 0);
+        return response;
     }
 
     /**

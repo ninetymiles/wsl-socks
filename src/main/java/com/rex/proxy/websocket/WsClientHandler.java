@@ -29,7 +29,7 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
     // Mark a pooled WebSocket whose current tunnel finished the connect handshake
     static final AttributeKey<Boolean> ATTR_ESTABLISHED = AttributeKey.valueOf("ws.tunnel.established");
 
-    private final Channel mSocksChannel; // Accepted socks client
+    private final Channel mLocalChannel; // Accepted local client channel, SOCKS or HTTP
     private final String mDstAddress;
     private final int mDstPort;
     private final Runnable mConnectTimeout; // Invoked when no connect response arrives in time
@@ -43,7 +43,7 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
     public WsClientHandler(Channel channel, String dstAddr, int dstPort,
                            Runnable connectTimeout, Runnable connectFailed) {
         sLogger.trace("<init> dstAddr={} dstPort={}", dstAddr, dstPort);
-        mSocksChannel = channel;
+        mLocalChannel = channel;
         mDstAddress = dstAddr;
         mDstPort = dstPort;
         mConnectTimeout = connectTimeout;
@@ -74,8 +74,8 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
         // Ignore a late event that belongs to a previous tunnel.
         if ("event".equalsIgnoreCase(response.type) && "closed".equalsIgnoreCase(response.action)) {
             if (response.generation != null && response.generation == mGeneration) {
-                sLogger.debug("Target closed by remote, close local {}", mSocksChannel);
-                mSocksChannel.close();
+                sLogger.debug("Target closed by remote, close local {}", mLocalChannel);
+                mLocalChannel.close();
             }
             return;
         }
@@ -87,31 +87,31 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
         cancelTimeout();
         if ("success".equalsIgnoreCase(response.action)) {
             // Success
-            sLogger.debug("Relay {} with {}", mSocksChannel, ctx.channel());
+            sLogger.debug("Relay {} with {}", mLocalChannel, ctx.channel());
             if (response.generation != null) {
                 mGeneration = response.generation;
             }
             ctx.channel().attr(ATTR_ESTABLISHED).set(true);
             //ctx.pipeline().addLast(new LoggingHandler(LogLevel.DEBUG)); // Print relayed data
             // Resume the local side when the WebSocket becomes writable again
-            ctx.pipeline().addLast(new WritabilityRelayHandler(mSocksChannel));
-            ctx.pipeline().addLast(new WsProxyWsToRaw(mSocksChannel));
+            ctx.pipeline().addLast(new WritabilityRelayHandler(mLocalChannel));
+            ctx.pipeline().addLast(new WsProxyWsToRaw(mLocalChannel));
 
             // Attach the local side on the local event loop: the state handler reacts to the
             // event below and dispatches its own work to the same loop, so it runs after this.
             final Channel wsChannel = ctx.channel();
             Runnable attachLocal = () -> {
-                if (!mSocksChannel.isActive()) {
+                if (!mLocalChannel.isActive()) {
                     return;
                 }
                 // Resume the WebSocket when the local side becomes writable again
-                mSocksChannel.pipeline().addLast(new WsProxyRawToWs(wsChannel));
-                mSocksChannel.pipeline().addLast(new WritabilityRelayHandler(wsChannel));
+                mLocalChannel.pipeline().addLast(new WsProxyRawToWs(wsChannel));
+                mLocalChannel.pipeline().addLast(new WritabilityRelayHandler(wsChannel));
             };
-            if (mSocksChannel.eventLoop().inEventLoop()) {
+            if (mLocalChannel.eventLoop().inEventLoop()) {
                 attachLocal.run();
             } else {
-                mSocksChannel.eventLoop().execute(attachLocal);
+                mLocalChannel.eventLoop().execute(attachLocal);
             }
 
             // XXX: Fire event on pipeline, make sure deliver to all the handlers

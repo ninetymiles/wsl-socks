@@ -35,7 +35,8 @@ public class ControlAuthBuilderTest {
     public void testBase64Nonce() {
         String credential = new ControlAuthBuilder()
                 .setSecret(SECRET)
-                .setNonce(Base64.getEncoder().encodeToString(NONCE))
+                // The wire carries Base64, the caller decodes it before handing bytes to the builder
+                .setNonce(Base64.getDecoder().decode(Base64.getEncoder().encodeToString(NONCE)))
                 .setAddress("www.amazon.com")
                 .setPort(443)
                 .build();
@@ -46,7 +47,7 @@ public class ControlAuthBuilderTest {
     public void testUUIDSecret() {
         String credential = new ControlAuthBuilder()
                 .setSecret("c5c7c9d7-051c-4356-b133-0d04ba6a0a41")
-                .setNonce("/lei32T2SfQI5PXh4ZQpkdXka14T4J5m5QNZWivIgi8=")
+                .setNonce(Base64.getDecoder().decode("/lei32T2SfQI5PXh4ZQpkdXka14T4J5m5QNZWivIgi8="))
                 .setAddress("www.amazon.com")
                 .setPort(443)
                 .build();

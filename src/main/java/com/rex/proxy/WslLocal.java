@@ -4,11 +4,13 @@ import com.rex.proxy.http.HttpServerInitializer;
 import com.rex.proxy.socks.SocksServerInitializer;
 import com.rex.proxy.websocket.WebSocketChannelPoolManager;
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.group.ChannelGroup;
+import io.netty.channel.group.ChannelGroupFuture;
 import io.netty.channel.group.DefaultChannelGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
@@ -143,32 +145,48 @@ public class WslLocal {
 
         // Recreate the event loops and the child registry on every start, a stop
         // shuts the previous ones down and clears the fields.
-        ensureGroups();
-        mChildGroup = new DefaultChannelGroup("wsl-local", GlobalEventExecutor.INSTANCE);
+        try {
+            ensureGroups();
+            mChildGroup = new DefaultChannelGroup("wsl-local", GlobalEventExecutor.INSTANCE);
 
-        if (mConfig.proxyUri != null) {
-            // The pool is owned by the local proxy lifecycle and uses its worker group
-            WebSocketChannelPoolManager.getInstance().init(mConfig, mWorkerGroup);
+            if (mConfig.proxyUri != null) {
+                // The pool is owned by the local proxy lifecycle and uses its worker group
+                WebSocketChannelPoolManager.getInstance().init(mConfig, mWorkerGroup);
+            }
+
+            ChannelInitializer<SocketChannel> childHandler;
+            if ("http".equalsIgnoreCase(mConfig.bindProtocol)) {
+                sLogger.info("Bind HTTP proxy");
+                childHandler = new HttpServerInitializer(mConfig, mChildGroup);
+            } else {
+                sLogger.info("Bind SOCKS proxy");
+                childHandler = new SocksServerInitializer(mConfig, mChildGroup);
+            }
+            ServerBootstrap bootstrap = new ServerBootstrap()
+                    .group(mBossGroup, mWorkerGroup)
+                    .channel(NioServerSocketChannel.class)
+                    .option(ChannelOption.SO_REUSEADDR, true)
+                    //.handler(new LoggingHandler(LogLevel.INFO))
+                    .childHandler(childHandler)
+                    .childOption(ChannelOption.SO_KEEPALIVE, true);
+            mChannelFuture = bootstrap
+                    .bind(new InetSocketAddress(mConfig.bindAddress, mConfig.bindPort))
+                    .syncUninterruptibly();
+        } catch (Throwable ex) {
+            // A failed start must not leave the event loops or the pool behind, and a
+            // later start must work because releaseResources clears every field
+            sLogger.error("Failed to start", ex);
+            releaseResources();
+            if (ex instanceof RuntimeException) {
+                throw (RuntimeException) ex;
+            }
+            if (ex instanceof Error) {
+                throw (Error) ex;
+            }
+            // Netty rethrows bind failures as checked exceptions from syncUninterruptibly
+            throw new IllegalStateException("Failed to start", ex);
         }
 
-        ChannelInitializer<SocketChannel> childHandler;
-        if ("http".equalsIgnoreCase(mConfig.bindProtocol)) {
-            sLogger.info("Bind HTTP proxy");
-            childHandler = new HttpServerInitializer(mConfig, mChildGroup);
-        } else {
-            sLogger.info("Bind SOCKS proxy");
-            childHandler = new SocksServerInitializer(mConfig, mChildGroup);
-        }
-        ServerBootstrap bootstrap = new ServerBootstrap()
-                .group(mBossGroup, mWorkerGroup)
-                .channel(NioServerSocketChannel.class)
-                .option(ChannelOption.SO_REUSEADDR, true)
-                //.handler(new LoggingHandler(LogLevel.INFO))
-                .childHandler(childHandler)
-                .childOption(ChannelOption.SO_KEEPALIVE, true);
-        mChannelFuture = bootstrap
-                .bind(new InetSocketAddress(mConfig.bindAddress, mConfig.bindPort))
-                .syncUninterruptibly();
         sLogger.info("Bind address:{}", mChannelFuture.channel().localAddress());
         mRunning.set(true);
 
@@ -184,30 +202,60 @@ public class WslLocal {
             sLogger.warn("not started");
             return this;
         }
+        releaseResources();
+        return this;
+    }
 
+    /**
+     * Release everything this instance owns. The fields are cleared first so a concurrent
+     * or later start neither sees nor reuses a half closed resource.
+     */
+    private void releaseResources() {
         final ChannelFuture listener = mChannelFuture;
+        final ChannelGroup childChannels = mChildGroup;
         final EventLoopGroup boss = mBossGroup;
         final EventLoopGroup worker = mWorkerGroup;
         mChannelFuture = null;
         mBossGroup = null;
         mWorkerGroup = null;
 
-        // The pool is a JVM-wide singleton, so stopping one local instance also
-        // closes it for every local instance in this JVM (see design known gap G8).
-        WebSocketChannelPoolManager.getInstance().shutdown();
-
         // Stop accepting first, then drop the accepted and outbound connections.
         // Target and pooled WebSocket channels belong to the worker group and are
         // released by its shutdown below.
         if (listener != null) {
-            listener.channel().close().syncUninterruptibly();
+            closeAndAwait(listener.channel());
         }
-        if (mChildGroup != null) {
-            mChildGroup.close().awaitUninterruptibly();
+
+        // The pool is a JVM-wide singleton, so stopping one local instance also
+        // closes it for every local instance in this JVM (see design known gap G8).
+        WebSocketChannelPoolManager.getInstance().shutdown();
+
+        if (childChannels != null) {
+            closeAndAwait(childChannels, worker);
         }
         shutdownGroup(boss);
         shutdownGroup(worker);
-        return this;
+    }
+
+    /**
+     * Close a channel and wait for it, unless the caller already runs on its event loop.
+     */
+    private static void closeAndAwait(Channel channel) {
+        ChannelFuture future = channel.close();
+        if (!channel.eventLoop().inEventLoop()) {
+            future.awaitUninterruptibly();
+        }
+    }
+
+    /**
+     * Close every channel of the group and wait for it, unless the caller runs on the
+     * group event loops, where waiting would block the very loops that must run the closes.
+     */
+    private static void closeAndAwait(ChannelGroup channels, EventLoopGroup group) {
+        ChannelGroupFuture future = channels.close();
+        if (group == null || !inEventLoop(group)) {
+            future.awaitUninterruptibly();
+        }
     }
 
     private void ensureGroups() {
