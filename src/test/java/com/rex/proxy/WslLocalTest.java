@@ -5,6 +5,9 @@ import com.rex.proxy.utils.EchoServer;
 import com.rex.proxy.utils.TestPorts;
 import com.rex.proxy.websocket.WsProxyProtocol;
 import com.rex.proxy.websocket.control.ControlMessage;
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.netty.handler.codec.socksx.v5.Socks5AddressType;
 import okhttp3.*;
 import okhttp3.mockwebserver.MockResponse;
@@ -61,9 +64,38 @@ public class WslLocalTest {
         }
     }
 
-    // Test Socks5Server by URLConnection without auth
     @Test
-    public void testAnonymous() throws Exception {
+    public void testSingleCredentialDisablesAuthAndWarns() throws Exception {
+        ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(WslLocal.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+
+        WslLocal proxy = null;
+        try {
+            WslLocal.Configuration cfg = new WslLocal.Configuration(0);
+            cfg.authUser = "account"; // password intentionally missing
+            proxy = new WslLocal().config(cfg).start();
+
+            boolean warned = false;
+            for (ILoggingEvent event : appender.list) {
+                if (event.getLevel() == Level.WARN
+                        && event.getFormattedMessage().contains("authentication is disabled")) {
+                    warned = true;
+                    break;
+                }
+            }
+            assertTrue("Startup must warn when only one credential is configured", warned);
+        } finally {
+            if (proxy != null) {
+                proxy.stop();
+            }
+            logger.detachAppender(appender);
+        }
+    }
+
+    // Test Socks5Server by URLConnection without auth
+    @Test    public void testAnonymous() throws Exception {
         MockWebServer server = new MockWebServer();
         server.enqueue(new MockResponse().setResponseCode(200).setBody("HelloWorld!"));
         server.start();

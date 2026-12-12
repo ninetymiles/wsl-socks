@@ -70,6 +70,22 @@ public class BridgeChannelHandlerTest {
     }
 
     @Test
+    public void testReleaseWhenOutputInactive() throws Exception {
+        EmbeddedChannel inbound = new EmbeddedChannel();
+        EmbeddedChannel outbound = new EmbeddedChannel();
+        outbound.close();
+
+        BridgeChannelHandler relay = new BridgeChannelHandler(outbound);
+        inbound.pipeline().addLast(relay);
+
+        ByteBuf buf = Unpooled.wrappedBuffer("HelloWorld!".getBytes());
+        inbound.writeInbound(buf);
+
+        assertEquals("A dead output must release the message instead of leaking it", 0, buf.refCnt());
+        inbound.close();
+    }
+
+    @Test
     public void testCaughtException() throws Exception {
         EmbeddedChannel inbound = new EmbeddedChannel(); // ByteBuf
         EmbeddedChannel outbound = new EmbeddedChannel(); // BinaryWebSocketFrame

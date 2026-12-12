@@ -47,6 +47,8 @@ authPassword=password
 
 If you need a simple standalone socks5 proxy, remove the 'proxyUri' property.
 
+When 'proxyUri' is configured, only the SOCKS5 CONNECT command is supported. BIND and UDP ASSOCIATE return COMMAND_UNSUPPORTED and the connection is closed.
+
 #### WebSocket connection pool
 
 The local proxy reuses WebSocket tunnels through one global connection pool.

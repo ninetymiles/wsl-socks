@@ -40,9 +40,10 @@ package com.rex.proxy.websocket.control;
  *
  * generation correlates success with closed, it identifies the current tunnel of a reused WebSocket.
  *
- * If proxy connection failed, server will send failure response, and force shutdown the socket after 3 seconds timeout,
- * client should close the socket immediately when receive the message.
+ * If the target connection failed, server replies a failure response and keeps the WebSocket and its
+ * authorization state, so the connection can be reused for another target. Only this target tunnel fails.
  * S -> C {'type':'response', 'action':'failure'}
+ * The client reports the failure to the inbound connection and returns the WebSocket to the pool.
  *
  * If token auth failed, server will send reject response, and force shutdown the socket after 3 seconds
  * S -> C {'type':'response', 'action':'reject'}

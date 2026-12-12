@@ -25,18 +25,29 @@ public final class Socks5InitialRequestHandler extends SimpleChannelInboundHandl
 
     @Override
     public void channelRead0(ChannelHandlerContext ctx, Socks5InitialRequest request) throws Exception {
-        sLogger.debug("InitialRequest");
-        if (mConfig.authUser != null && mConfig.authPassword != null) {
+        sLogger.debug("InitialRequest methods={}", request.authMethods());
+
+        final boolean auth = mConfig.authUser != null && mConfig.authPassword != null;
+        final Socks5AuthMethod method = auth ? Socks5AuthMethod.PASSWORD : Socks5AuthMethod.NO_AUTH;
+
+        // RFC 1928 §3: choose a method offered by the client, never reply with one it did not declare
+        if (!request.authMethods().contains(method)) {
+            sLogger.warn("No acceptable auth method from {} - offered {}", ctx.channel().remoteAddress(), request.authMethods());
+            ctx.writeAndFlush(new DefaultSocks5InitialResponse(Socks5AuthMethod.UNACCEPTED))
+                    .addListener(ChannelFutureListener.CLOSE);
+            return;
+        }
+
+        if (auth) {
             ctx.pipeline()
                     .addLast(new Socks5PasswordAuthRequestDecoder())
                     .addLast(new Socks5PasswordAuthRequestHandler(mConfig));
-            ctx.writeAndFlush(new DefaultSocks5InitialResponse(Socks5AuthMethod.PASSWORD));
         } else {
             ctx.pipeline()
                     .addLast(new Socks5CommandRequestDecoder())
                     .addLast(new Socks5CommandRequestHandler(mConfig));
-            ctx.writeAndFlush(new DefaultSocks5InitialResponse(Socks5AuthMethod.NO_AUTH));
         }
+        ctx.writeAndFlush(new DefaultSocks5InitialResponse(method));
 
         sLogger.trace("Remove initial request decoder");
         try {

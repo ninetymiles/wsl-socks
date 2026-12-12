@@ -92,7 +92,7 @@ WslLocal 入站
 | S→C | `authorized` | `type` | 连接级授权成功 |
 | C→S | `connect` | `type=request`、`action=connect`、`address`、`port`、可选 `token` | 请求连接目标；未授权时可携带逐请求 token |
 | S→C | `success` | `type=response`、`action=success`、`generation` | 目标已连接，`generation` 标识本次隧道，随后进入二进制转发 |
-| S→C | `failure` | `type=response`、`action=failure` | 目标连接失败，服务端随后关闭 WebSocket |
+| S→C | `failure` | `type=response`、`action=failure` | 目标连接失败，服务端保留 WebSocket 与其授权状态，可继续复用 |
 | S→C | `reject` | `type=response`、`action=reject` | token 校验失败，服务端随后关闭连接 |
 | S→C | `closed` | `type=event`、`action=closed`、`generation` | 当前目标正常关闭；WebSocket 与授权状态保留，可继续复用 |
 | C→S | `disconnect` | `type=request`、`action=disconnect` | 释放当前目标，保留 WebSocket 与授权状态 |
@@ -132,7 +132,7 @@ WslLocal 入站
 
 ```
 [IDLE] --connect--> [CONNECTING] --success--> [ESTABLISHED]
-  ^                    |  \--failure--> WS close
+  ^                    |  \--failure--> keep WS + authorization, reusable
   |                    |
   +---disconnect-------+  close target, keep WS + authorization
 [ESTABLISHED] --target close--> send closed, keep WS + authorization
@@ -186,7 +186,7 @@ WslLocal 入站
 
 1. 收到 `connect`：先校验授权（已授权则跳过）；然后 `closeTarget` 关闭上一个目标、递增 generation，并取得旧目标清理 future；再发起目标 `Bootstrap`。
 2. 目标连接成功：等待“旧目标清理完成 + generation 未变 + 双方 active”后，才在 WebSocket 事件循环挂载 `WsProxyWsToRaw`、保存 `ATTR_TARGET`，回复携带 generation 的 `success`。旧目标清理完成前不回复 `success`。
-3. 目标连接失败：回复 `failure` 并关闭 WebSocket。
+3. 目标连接失败：回复 `failure`，保留 WebSocket 与授权状态（可继续复用）。
 4. 收到 `disconnect`：`closeTarget`，保留 WebSocket 与授权。
 5. WebSocket `channelInactive`：`closeTarget`。
 6. 目标通道空闲 900 秒：`IdleStateHandler` 关闭目标；WebSocket 保持。
@@ -286,6 +286,11 @@ WslLocal 入站
 | G19 | P2 | 已解决：常量统一到 `WsProxyProtocol`，删除 `WslConfig`、`Wsl.Configuration`/`Wsl.mConfig`（`WslLocal.mHttpChannelFuture` 已不存在） | [WsProxyProtocol](/src/main/java/com/rex/proxy/websocket/WsProxyProtocol.java) | 由 `cleanup-ws-lifecycle` 落地 |
 | G20 | P2 | 已解决：本地 HTTP 认证失败写 407 后立即返回，不再建立目标连接 | [HttpServerPathInterceptor](/src/main/java/com/rex/proxy/http/HttpServerPathInterceptor.java#L77-L88) | 由 `cleanup-ws-lifecycle` 落地 |
 | G21 | P1 | 未修复：`proxyCertVerify=true` 时只校验证书链，未设置 `endpointIdentificationAlgorithm("HTTPS")`，因此不校验证书主机名 | [createSslContext](/src/main/java/com/rex/proxy/websocket/PooledWsClientInitializer.java#L57-L67)、[newHandler](/src/main/java/com/rex/proxy/websocket/PooledWsClientInitializer.java#L89-L92) | 任意受信任证书都能通过校验，包括与连接主机名不符的证书；修复方式为一行 `endpointIdentificationAlgorithm("HTTPS")`，但会让“证书名与连接地址不符”的现存用法失败，故暂不修复 |
+| G22 | P1 | 直连模式 UDP 中继不可用：解码器是 `ByteToMessageDecoder`，但 UDP 通道入站是 `DatagramPacket`，解码器不会执行；回程消息缺少地址字段会在编码阶段 NPE；每数据报新建 UDP socket 且不回收（`mChannelMap` 永不清理，依赖 `finalize`）；不校验客户端地址、不支持 FRAG | [Socks5UdpRelayHandler](/src/main/java/com/rex/proxy/socks/v5/Socks5UdpRelayHandler.java)、[Socks5UdpRelayMessageDecoder](/src/main/java/com/rex/proxy/socks/v5/Socks5UdpRelayMessageDecoder.java) | `UDP ASSOCIATE` 只能拿到绑定地址，中继不工作；隧道模式下已改为返回 `COMMAND_UNSUPPORTED` |
+| G23 | P1 | 直连模式 BIND：忽略客户端声明的对端地址、`BND.ADDR` 返回通配地址、每次 accept 都向同一条 SOCKS 控制连接写 SUCCESS | [SocksBindInitializer](/src/main/java/com/rex/proxy/socks/SocksBindInitializer.java#L46-L54) | 多对端接入会污染数据流；隧道模式下已改为返回 `COMMAND_UNSUPPORTED` |
+| G24 | P2 | 直连转发无背压：`BridgeChannelHandler` 直接把源数据写入目的通道，不检查目的 `isWritable()` | [BridgeChannelHandler](/src/main/java/com/rex/proxy/common/BridgeChannelHandler.java#L26-L35) | 慢消费者会让 outbound buffer 无界增长；隧道模式由 `WritabilityRelayHandler` 覆盖 |
+| G25 | P2 | 直连转发不传播半关闭：一侧 `shutdownOutput` 后直接关闭整条连接 | [BridgeChannelInitializer](/src/main/java/com/rex/proxy/common/BridgeChannelInitializer.java#L60-L86) | 客户端 `shutdownOutput` 后读取响应可能被截断 |
+| G26 | P2 | 隧道模式的就绪/失败仍是 fire-and-forget 用户事件：无重放、失败是第二个事件、无取消语义，多阶段命令不可组合 | [RemoteStateEvent](/src/main/java/com/rex/proxy/WslLocal.java#L255-L257)、[WsClientHandler](/src/main/java/com/rex/proxy/websocket/WsClientHandler.java#L88-L121) | 未来 BIND/UDP 隧道化需要 bound→accepted 等多阶段结果时，应改为 promise/session 协调器模型而非继续新增事件 |
 
 ## Test Coverage
 

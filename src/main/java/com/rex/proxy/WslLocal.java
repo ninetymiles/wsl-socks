@@ -110,6 +110,11 @@ public class WslLocal {
             return this;
         }
 
+        // Credentials take effect as a pair, warn instead of silently running without authentication
+        if ((mConfig.authUser == null) != (mConfig.authPassword == null)) {
+            sLogger.warn("Only one of authUser and authPassword is configured, authentication is disabled");
+        }
+
         if (mConfig.proxyUri != null) {
             String scheme = mConfig.proxyUri.getScheme() == null ? "ws" : mConfig.proxyUri.getScheme();
             final String host = mConfig.proxyUri.getHost() == null ? "127.0.0.1" : mConfig.proxyUri.getHost();

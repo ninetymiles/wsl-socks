@@ -65,6 +65,30 @@ public class ConnectionPoolIntegrationTest {
     }
 
     @Test
+    public void testConnectWithPayloadInOneWrite() throws Exception {
+        EchoServer echoServer = new EchoServer().start();
+        WslServer server = new WslServer()
+                .config(new WslServer.Configuration("127.0.0.1", 0))
+                .start();
+
+        WslLocal.Configuration config = new WslLocal.Configuration();
+        config.bindAddress = "127.0.0.1";
+        config.bindPort = 0;
+        config.proxyUri = new URI("ws://127.0.0.1:" + server.port() + "/");
+        WslLocal local = new WslLocal().config(config).start();
+
+        try {
+            // The client sends the CONNECT command and the target payload in one write, so the
+            // payload arrives before the tunnel is ready and must not be dropped
+            socksEchoPipelined(local.port(), "127.0.0.1", echoServer.port(), "pipelined-payload");
+        } finally {
+            local.stop();
+            server.stop();
+            echoServer.stop();
+        }
+    }
+
+    @Test
     public void testReuseAcrossClientConnections() throws Exception {
         EchoServer echoServer = new EchoServer().start();
         WslServer server = new WslServer()
@@ -732,6 +756,43 @@ public class ConnectionPoolIntegrationTest {
             byte[] echo = new byte[data.length];
             in.readFully(echo);
             assertArrayEquals(data, echo);
+        } finally {
+            client.close();
+        }
+    }
+
+    private void socksEchoPipelined(int proxyPort, String host, int targetPort, String payload) throws Exception {
+        Socket client = new Socket();
+        try {
+            client.connect(new InetSocketAddress("127.0.0.1", proxyPort), 3000);
+            client.setSoTimeout(5000);
+            DataOutputStream out = new DataOutputStream(client.getOutputStream());
+            DataInputStream in = new DataInputStream(client.getInputStream());
+
+            out.write(new byte[] { 0x05, 0x01, 0x00 });
+            assertEquals(0x05, in.readUnsignedByte());
+            assertEquals(0x00, in.readUnsignedByte());
+
+            byte[] data = payload.getBytes(StandardCharsets.UTF_8);
+            ByteArrayOutputStream request = new ByteArrayOutputStream();
+            request.write(0x05); // VER
+            request.write(0x01); // CONNECT
+            request.write(0x00); // RSV
+            request.write(0x01); // IPv4
+            request.write(InetAddress.getByName(host).getAddress());
+            request.write((targetPort >> 8) & 0xff);
+            request.write(targetPort & 0xff);
+            request.write(data); // Payload in the same write as the command
+            out.write(request.toByteArray());
+            out.flush();
+
+            byte[] response = new byte[10];
+            in.readFully(response);
+            assertEquals(0x00, response[1]);
+
+            byte[] echo = new byte[data.length];
+            in.readFully(echo);
+            assertArrayEquals("Payload sent before SUCCESS must reach the target", data, echo);
         } finally {
             client.close();
         }

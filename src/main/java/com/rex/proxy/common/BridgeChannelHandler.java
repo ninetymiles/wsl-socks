@@ -26,9 +26,12 @@ public final class BridgeChannelHandler extends ChannelInboundHandlerAdapter {
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
         //sLogger.trace("ctx={} msg={}", ctx, msg);
-        ReferenceCountUtil.retain(msg);
+        // This handler owns the inbound message, the write path takes over the reference.
+        // A dead output never consumes it, so release it here instead of leaking.
         if (mOutput.isActive()) {
             mOutput.writeAndFlush(msg);
+        } else {
+            ReferenceCountUtil.release(msg);
         }
     }
 

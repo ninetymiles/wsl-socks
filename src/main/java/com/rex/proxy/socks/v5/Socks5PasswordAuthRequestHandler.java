@@ -10,6 +10,8 @@ import io.netty.handler.codec.socksx.v5.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.NoSuchElementException;
 
 @ChannelHandler.Sharable
@@ -26,7 +28,14 @@ public final class Socks5PasswordAuthRequestHandler extends SimpleChannelInbound
     @Override
     public void channelRead0(ChannelHandlerContext ctx, Socks5PasswordAuthRequest request) throws Exception {
         sLogger.debug("PasswordAuthRequest");
-        if (request.username().equals(mConfig.authUser) && request.password().equals(mConfig.authPassword)) {
+        // Constant time comparison, both config fields are non-null when this handler is installed
+        boolean matched = MessageDigest.isEqual(
+                request.username().getBytes(StandardCharsets.UTF_8),
+                mConfig.authUser.getBytes(StandardCharsets.UTF_8));
+        matched &= MessageDigest.isEqual(
+                request.password().getBytes(StandardCharsets.UTF_8),
+                mConfig.authPassword.getBytes(StandardCharsets.UTF_8));
+        if (matched) {
             sLogger.info("SOCKS authentication accepted from {}", ctx.channel().remoteAddress());
 
             ctx.pipeline()

@@ -314,6 +314,29 @@ public class HttpServerPathInterceptorTest {
     }
 
     @Test
+    public void testSingleCredentialDisablesAuthentication() throws Exception {
+        EchoServer echo = new EchoServer().start();
+        WslLocal.Configuration config = new WslLocal.Configuration();
+        config.authUser = "account"; // password intentionally missing, credentials work as a pair
+        EventLoopGroup group = new NioEventLoopGroup();
+        EmbeddedChannel channel = new EmbeddedChannel();
+        try {
+            channel.pipeline().addLast(new HttpServerPathInterceptor(config).group(group));
+            channel.writeInbound(new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.CONNECT,
+                    "127.0.0.1:" + echo.port()));
+
+            Object response = awaitOutboundMessage(channel, 5000);
+            assertNotNull(response);
+            assertEquals("A single configured credential must not require Proxy-Authorization", 200,
+                    ((FullHttpResponse) response).status().code());
+        } finally {
+            channel.close();
+            group.shutdownGracefully();
+            echo.stop();
+        }
+    }
+
+    @Test
     public void testAuthorizationTokenIsCaseSensitive() {
         EmbeddedChannel channel = new EmbeddedChannel(new HttpServerPathInterceptor(authConfig()));
         try {

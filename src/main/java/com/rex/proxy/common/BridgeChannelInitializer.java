@@ -45,16 +45,7 @@ public class BridgeChannelInitializer extends ChannelInitializer<SocketChannel> 
         sLogger.debug("Bridge {} with {}", mContext.channel(), ch);
         ch.pipeline()
                 //.addLast(new LoggingHandler(LogLevel.DEBUG)) // Print relayed data
-                .addLast(new BridgeChannelHandler(mContext.channel()))
-                .addLast(new ChannelInboundHandlerAdapter() {
-                    @Override
-                    public void channelActive(ChannelHandlerContext ctx) throws Exception {
-                        super.channelActive(ctx);
-                        sLogger.trace("channel={}", ctx.channel());
-                        ctx.pipeline().remove(this);
-                        ctx.pipeline().fireUserEventTriggered(WslLocal.RemoteStateEvent.REMOTE_READY);
-                    }
-                });
+                .addLast(new BridgeChannelHandler(mContext.channel()));
         //sLogger.trace("Remote pipeline:{}", ch.pipeline());
 
         ch.closeFuture().addListener(new ChannelFutureListener() {

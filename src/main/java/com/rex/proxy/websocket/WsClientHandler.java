@@ -96,9 +96,23 @@ public class WsClientHandler extends SimpleChannelInboundHandler<ControlMessage>
             // Resume the local side when the WebSocket becomes writable again
             ctx.pipeline().addLast(new WritabilityRelayHandler(mSocksChannel));
             ctx.pipeline().addLast(new WsProxyWsToRaw(mSocksChannel));
-            // Resume the WebSocket when the local side becomes writable again
-            mSocksChannel.pipeline().addLast(new WsProxyRawToWs(ctx.channel()));
-            mSocksChannel.pipeline().addLast(new WritabilityRelayHandler(ctx.channel()));
+
+            // Attach the local side on the local event loop: the state handler reacts to the
+            // event below and dispatches its own work to the same loop, so it runs after this.
+            final Channel wsChannel = ctx.channel();
+            Runnable attachLocal = () -> {
+                if (!mSocksChannel.isActive()) {
+                    return;
+                }
+                // Resume the WebSocket when the local side becomes writable again
+                mSocksChannel.pipeline().addLast(new WsProxyRawToWs(wsChannel));
+                mSocksChannel.pipeline().addLast(new WritabilityRelayHandler(wsChannel));
+            };
+            if (mSocksChannel.eventLoop().inEventLoop()) {
+                attachLocal.run();
+            } else {
+                mSocksChannel.eventLoop().execute(attachLocal);
+            }
 
             // XXX: Fire event on pipeline, make sure deliver to all the handlers
             ctx.pipeline().fireUserEventTriggered(WslLocal.RemoteStateEvent.REMOTE_READY);

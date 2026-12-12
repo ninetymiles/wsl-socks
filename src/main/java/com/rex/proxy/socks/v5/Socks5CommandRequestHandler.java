@@ -6,27 +6,35 @@ import com.rex.proxy.socks.SocksBindInitializer;
 import com.rex.proxy.websocket.PooledWebSocketConnector;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
 import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.codec.socksx.v5.*;
+import io.netty.util.ReferenceCountUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.Inet6Address;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.function.Supplier;
 
-@ChannelHandler.Sharable
 public final class Socks5CommandRequestHandler extends SimpleChannelInboundHandler<Socks5CommandRequest> {
 
     private static final Logger sLogger = LoggerFactory.getLogger(Socks5CommandRequestHandler.class);
 
     private final WslLocal.Configuration mConfig;
     private EventLoop mEventLoop;
+
+    // Bytes that arrived together with the CONNECT command, held until the tunnel is ready.
+    // Only touched on the local channel event loop, and only while mConnecting is true.
+    private final List<ByteBuf> mPending = new ArrayList<>();
+    private boolean mConnecting;
 
     public Socks5CommandRequestHandler(WslLocal.Configuration config) {
         sLogger.trace("<init>");
@@ -43,19 +51,43 @@ public final class Socks5CommandRequestHandler extends SimpleChannelInboundHandl
     }
 
     @Override
+    public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+        // The decoder emits the bytes that follow the command as a separate ByteBuf right after
+        // the command, before the tunnel exists. Hold them here instead of dropping them at tail.
+        if (mConnecting && msg instanceof ByteBuf) {
+            mPending.add((ByteBuf) msg);
+            return;
+        }
+        super.channelRead(ctx, msg);
+    }
+
+    @Override
     public void channelRead0(final ChannelHandlerContext ctx, final Socks5CommandRequest request) throws Exception {
         sLogger.info("CommandRequest {} dstAddr={}:{}", request.type(), request.dstAddr(), request.dstPort());
 
-        try {
-            ctx.pipeline().remove(Socks5CommandRequestDecoder.class);
+        final boolean tunnelConnect = mConfig.proxyUri != null
+                && Socks5CommandType.CONNECT.equals(request.type());
+
+        // In tunnel mode the decoder stays attached and local reads pause: the bytes that follow
+        // the command are buffered by this handler until the tunnel is ready, then flushed.
+        if (!tunnelConnect) {
+            removeIfPresent(ctx, Socks5CommandRequestDecoder.class);
             sLogger.trace("Remove command request decoder");
-        } catch (NoSuchElementException ex) {
-            // test case will assemble without decoder
         }
 
         final EventLoop loop = (mEventLoop != null)
                 ? mEventLoop
                 : ctx.channel().eventLoop();
+
+        // Tunnel mode only supports CONNECT, BIND/UDP would otherwise bind a local port
+        // and silently bypass the tunnel routing policy
+        if (mConfig.proxyUri != null && !Socks5CommandType.CONNECT.equals(request.type())) {
+            sLogger.warn("Command {} is not supported in tunnel mode", request.type());
+            ctx.writeAndFlush(new DefaultSocks5CommandResponse(Socks5CommandStatus.COMMAND_UNSUPPORTED, Socks5AddressType.IPv4))
+                    .addListener(ChannelFutureListener.CLOSE);
+            ctx.pipeline().remove(this);
+            return;
+        }
 
         if (Socks5CommandType.CONNECT.equals(request.type())) {
             Bootstrap bootstrap = new Bootstrap()
@@ -76,24 +108,23 @@ public final class Socks5CommandRequestHandler extends SimpleChannelInboundHandl
                 }
                 sLogger.debug("Proxy tunnel to {}:{}", dstAddr, dstPort);
 
+                // Pause local reads and keep this handler to absorb the bytes that the decoder
+                // already emitted after the command
+                mConnecting = true;
+                ctx.channel().config().setAutoRead(false);
+                ctx.channel().closeFuture().addListener(future -> releasePending());
+
                 Supplier<SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>> handlerFactory = () -> new SimpleUserEventChannelHandler<WslLocal.RemoteStateEvent>() {
                     @Override
                     protected void eventReceived(ChannelHandlerContext remoteCtx, WslLocal.RemoteStateEvent evt) throws Exception {
                         sLogger.trace("evt:{} remoteCtx:{}", evt, remoteCtx);
                         switch (evt) {
                         case REMOTE_READY:
-                            sLogger.info("Tunnel established {}:{}", request.dstAddr(), request.dstPort());
-                            ctx.writeAndFlush(new DefaultSocks5CommandResponse(Socks5CommandStatus.SUCCESS, Socks5AddressType.IPv4));
-
-                            sLogger.trace("Remove socks5 server encoder");
-                            ctx.pipeline().remove(Socks5ServerEncoder.class);
                             remoteCtx.pipeline().remove(this);
-                            sLogger.trace("FINAL Local channel:{} pipeline:{}", ctx, ctx.pipeline());
-                            sLogger.trace("FINAL Remote channel:{} pipeline:{}", remoteCtx, remoteCtx.pipeline());
+                            runOnLocal(ctx, () -> completeTunnel(ctx));
                             break;
                         case REMOTE_FAILED:
-                            ctx.writeAndFlush(new DefaultSocks5CommandResponse(Socks5CommandStatus.FAILURE, Socks5AddressType.IPv4))
-                                    .addListener(ChannelFutureListener.CLOSE);
+                            runOnLocal(ctx, () -> failTunnel(ctx));
                             break;
                         default:
                             break;
@@ -228,9 +259,78 @@ public final class Socks5CommandRequestHandler extends SimpleChannelInboundHandl
                     .addListener(ChannelFutureListener.CLOSE);
         }
 
-        // Remove this after all command handel, avoid exception throw to other layer
-        sLogger.trace("Remove command request handler");
+        // In tunnel mode the handler stays until the tunnel is ready, it owns the buffered bytes
+        if (!tunnelConnect) {
+            sLogger.trace("Remove command request handler");
+            ctx.pipeline().remove(this);
+        }
+    }
+
+    /**
+     * Finish a tunnel CONNECT on the local event loop: the forwarding handler is already
+     * attached, so the bytes held since the command can be flushed before replying SUCCESS.
+     */
+    private void completeTunnel(ChannelHandlerContext ctx) {
+        mConnecting = false;
+        if (!ctx.channel().isActive()) {
+            releasePending();
+            return;
+        }
+        sLogger.info("Tunnel established");
+
+        removeIfPresent(ctx, Socks5CommandRequestDecoder.class);
+        ctx.writeAndFlush(new DefaultSocks5CommandResponse(Socks5CommandStatus.SUCCESS, Socks5AddressType.IPv4));
+        removeIfPresent(ctx, Socks5ServerEncoder.class);
+
+        flushPending(ctx);
+        ctx.channel().config().setAutoRead(true);
+
+        sLogger.trace("FINAL Local channel:{} pipeline:{}", ctx, ctx.pipeline());
         ctx.pipeline().remove(this);
+    }
+
+    /**
+     * Finish a failed tunnel CONNECT, the connection closes and nothing resumes reading.
+     */
+    private void failTunnel(ChannelHandlerContext ctx) {
+        mConnecting = false;
+        releasePending();
+        ctx.writeAndFlush(new DefaultSocks5CommandResponse(Socks5CommandStatus.FAILURE, Socks5AddressType.IPv4))
+                .addListener(ChannelFutureListener.CLOSE);
+    }
+
+    private void flushPending(ChannelHandlerContext ctx) {
+        for (ByteBuf buf : mPending) {
+            ctx.fireChannelRead(buf);
+        }
+        mPending.clear();
+    }
+
+    private void releasePending() {
+        for (ByteBuf buf : mPending) {
+            ReferenceCountUtil.release(buf);
+        }
+        mPending.clear();
+        mConnecting = false;
+    }
+
+    /**
+     * Events are fired on the WebSocket event loop, the local pipeline must be touched on its own.
+     */
+    private static void runOnLocal(ChannelHandlerContext ctx, Runnable task) {
+        if (ctx.channel().eventLoop().inEventLoop()) {
+            task.run();
+        } else {
+            ctx.channel().eventLoop().execute(task);
+        }
+    }
+
+    private static void removeIfPresent(ChannelHandlerContext ctx, Class<? extends ChannelHandler> type) {
+        try {
+            ctx.pipeline().remove(type);
+        } catch (NoSuchElementException ex) {
+            // test case will assemble without decoder
+        }
     }
 
     @Override

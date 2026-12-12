@@ -13,6 +13,7 @@ import org.slf4j.LoggerFactory;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
@@ -97,28 +98,8 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
                     switch (evt) {
                     case REMOTE_READY:
                         sLogger.info("Tunnel established {}", uri);
-                        // This event is fired on the WebSocket event loop, while the accepted socket is
-                        // owned by another one. The response and the pipeline conversion must therefore
-                        // run on the socket event loop: a client that sends its first bytes right after
-                        // the 200 would otherwise be read concurrently with the conversion and decoded
-                        // by the HTTP handlers that are being removed, losing the tunnelled data.
                         remoteCtx.pipeline().remove(this);
-                        Runnable established = () -> {
-                            if (!ctx.channel().isActive()) {
-                                return;
-                            }
-                            ctx.writeAndFlush(new DefaultFullHttpResponse(protocolVersion, HttpResponseStatus.OK));
-                            // The handshake timeout must stop with the HTTP decoders, it never applies to the tunnel
-                            removeIfPresent(ctx, ReadTimeoutHandler.class);
-                            removeIfPresent(ctx, HttpServerCodec.class);
-                            removeIfPresent(ctx, HttpObjectAggregator.class);
-                            removeIfPresent(ctx, HttpServerPathInterceptor.class);
-                        };
-                        if (ctx.channel().eventLoop().inEventLoop()) {
-                            established.run();
-                        } else {
-                            ctx.channel().eventLoop().execute(established);
-                        }
+                        completeTunnel(ctx, protocolVersion);
                         break;
                     case REMOTE_FAILED:
                         ctx.writeAndFlush(new DefaultFullHttpResponse(protocolVersion, HttpResponseStatus.NOT_ACCEPTABLE))
@@ -155,9 +136,7 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
                                 sLogger.trace("future:{}", future);
                                 if (future.isSuccess()) {
                                     sLogger.info("Tunnel established {}", address);
-                                    future.channel()
-                                            .pipeline()
-                                            .addLast(handlerFactory.get());
+                                    completeTunnel(ctx, protocolVersion);
                                 } else {
                                     sLogger.warn("Connect failed {} - {}", address, future.cause() == null ? "null" : future.cause().getClass().getSimpleName());
                                     sLogger.debug("Connect failed {}", address, future.cause());
@@ -171,6 +150,33 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
             sLogger.warn("Not-acceptable <{}:{}> from {} - {}", addr, port, ctx.channel().remoteAddress(), ex.getMessage());
             ctx.writeAndFlush(new DefaultFullHttpResponse(request.protocolVersion(), HttpResponseStatus.NOT_ACCEPTABLE))
                     .addListener(ChannelFutureListener.CLOSE);
+        }
+    }
+
+    /**
+     * Reply 200 and convert the accepted socket into a tunnel once the target is connected.
+     * Called either from the direct connect future or from the WebSocket REMOTE_READY event,
+     * both of which may run on an event loop other than the accepted socket's. The response and
+     * the pipeline conversion must run on the socket event loop: a client that sends its first
+     * bytes right after the 200 would otherwise be read concurrently with the conversion and
+     * decoded by the HTTP handlers that are being removed, losing the tunnelled data.
+     */
+    private void completeTunnel(ChannelHandlerContext ctx, HttpVersion protocolVersion) {
+        Runnable established = () -> {
+            if (!ctx.channel().isActive()) {
+                return;
+            }
+            ctx.writeAndFlush(new DefaultFullHttpResponse(protocolVersion, HttpResponseStatus.OK));
+            // The handshake timeout must stop with the HTTP decoders, it never applies to the tunnel
+            removeIfPresent(ctx, ReadTimeoutHandler.class);
+            removeIfPresent(ctx, HttpServerCodec.class);
+            removeIfPresent(ctx, HttpObjectAggregator.class);
+            removeIfPresent(ctx, HttpServerPathInterceptor.class);
+        };
+        if (ctx.channel().eventLoop().inEventLoop()) {
+            established.run();
+        } else {
+            ctx.channel().eventLoop().execute(established);
         }
     }
 
@@ -204,7 +210,8 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
      * Validate the Basic proxy credential. The scheme is case insensitive, the Base64 token is not.
      */
     private boolean authorize(FullHttpRequest request) {
-        if (mConfig.authUser == null && mConfig.authPassword == null) {
+        // Authentication is enabled only when both credential fields are configured, same as SOCKS
+        if (mConfig.authUser == null || mConfig.authPassword == null) {
             return true;
         }
 
@@ -220,7 +227,9 @@ public class HttpServerPathInterceptor extends SimpleChannelInboundHandler<FullH
             return false;
         }
         String token = header.substring(separator + 1).trim();
-        return basicCredential(mConfig.authUser, mConfig.authPassword).equals(token);
+        return MessageDigest.isEqual(
+                basicCredential(mConfig.authUser, mConfig.authPassword).getBytes(StandardCharsets.UTF_8),
+                token.getBytes(StandardCharsets.UTF_8));
     }
 
     private static String basicCredential(String user, String password) {

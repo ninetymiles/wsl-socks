@@ -14,10 +14,12 @@ import org.slf4j.LoggerFactory;
 import java.net.DatagramSocket;
 import java.net.ServerSocket;
 import java.net.SocketException;
+import java.net.URI;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 
 public class Socks5CommandRequestHandlerTest {
@@ -64,13 +66,47 @@ public class Socks5CommandRequestHandlerTest {
     }
 
     @Test
-    public void testConnectWsProxySuccess() throws Exception {
-        // FIXME: Provide test case
+    public void testTunnelModeRejectsBind() throws Exception {
+        EventLoopGroup group = new NioEventLoopGroup();
+        EmbeddedChannel channel = new EmbeddedChannel();
+        try {
+            WslLocal.Configuration config = new WslLocal.Configuration();
+            config.proxyUri = new URI("ws://127.0.0.1:1");
+            channel.pipeline().addLast(new Socks5CommandRequestHandler(config).eventLoop(group.next()));
+            channel.writeInbound(new DefaultSocks5CommandRequest(Socks5CommandType.BIND,
+                    Socks5AddressType.IPv4, "0.0.0.0", 0));
+
+            DefaultSocks5CommandResponse response = awaitOutbound(channel, 5000);
+            assertNotNull(response);
+            assertEquals(Socks5CommandStatus.COMMAND_UNSUPPORTED, response.status());
+            channel.runPendingTasks();
+            assertFalse("Tunnel mode BIND must close the connection", channel.isActive());
+        } finally {
+            channel.close();
+            group.shutdownGracefully();
+        }
     }
 
     @Test
-    public void testConnectWsProxyFailed() throws Exception {
-        // FIXME: Provide test case
+    public void testTunnelModeRejectsUdpAssociate() throws Exception {
+        EventLoopGroup group = new NioEventLoopGroup();
+        EmbeddedChannel channel = new EmbeddedChannel();
+        try {
+            WslLocal.Configuration config = new WslLocal.Configuration();
+            config.proxyUri = new URI("ws://127.0.0.1:1");
+            channel.pipeline().addLast(new Socks5CommandRequestHandler(config).eventLoop(group.next()));
+            channel.writeInbound(new DefaultSocks5CommandRequest(Socks5CommandType.UDP_ASSOCIATE,
+                    Socks5AddressType.IPv4, "0.0.0.0", 0));
+
+            DefaultSocks5CommandResponse response = awaitOutbound(channel, 5000);
+            assertNotNull(response);
+            assertEquals(Socks5CommandStatus.COMMAND_UNSUPPORTED, response.status());
+            channel.runPendingTasks();
+            assertFalse("Tunnel mode UDP ASSOCIATE must close the connection", channel.isActive());
+        } finally {
+            channel.close();
+            group.shutdownGracefully();
+        }
     }
 
     @Test
